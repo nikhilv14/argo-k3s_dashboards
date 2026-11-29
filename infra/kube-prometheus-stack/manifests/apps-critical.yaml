@@ -122,12 +122,15 @@ spec:
         - alert: AppContainerOOMKilled
           expr: |
             kube_pod_container_status_last_terminated_reason{reason="OOMKilled",namespace=~"immich|llm"} == 1
+              and on(namespace, pod, container) (
+                increase(kube_pod_container_status_restarts_total{namespace=~"immich|llm"}[1h]) > 0
+              )
           for: 10m
           labels:
             severity: warning
           annotations:
-            summary: "{{ $labels.namespace }}/{{ $labels.pod }}/{{ $labels.container }} last exit was OOMKilled"
-            description: "Raise the container memory limit or investigate the leak; a restart will not fix it."
+            summary: "{{ $labels.namespace }}/{{ $labels.pod }}/{{ $labels.container }} was OOMKilled in the last hour"
+            description: "Container restarted after OOMKilled within the last hour. Check memory limit vs working set and recent logs; an old last_terminated_reason flag alone is not an active incident."
         - alert: AppPersistentVolumeFillingUp
           expr: |
             kubelet_volume_stats_used_bytes{namespace=~"immich|llm"}
