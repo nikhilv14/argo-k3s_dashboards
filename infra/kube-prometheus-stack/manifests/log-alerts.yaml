@@ -109,3 +109,46 @@ spec:
           annotations:
             summary: "The log-alert bridge is failing to evaluate its LogQL"
             description: "Loki query errors from log-alert-exporter. The affected rules publish 0, which silences their alerts instead of firing - check the bridge pod log for the query error."
+
+    - name: network.security
+      rules:
+        # A burst is judged against the same 15m window a day earlier plus an
+        # absolute floor, so a quiet night cannot make 20 rejects look like an
+        # attack. The multicast/broadcast noise is already dropped at ingestion
+        # by the syslog relay (DROP_REJECTS=noise), so these are the interesting
+        # rejects only. Measured baseline: ~142 per 15m.
+        - alert: RouterRejectBurst
+          expr: |
+            log_alert_value{rule="RouterRejects15m"} > 200
+            and
+            log_alert_value{rule="RouterRejects15m"}
+              > on() (3 * log_alert_value{rule="RouterRejectsYday15m"})
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Router rejected {{ $value }} flows in 15m (3x yesterday)"
+            description: "Firewall rejects are far above the same window yesterday. Read the sources on the network-router dashboard's reject panel before acting: a NEW source (not seen in the last day) is the interesting case, a chatty IoT device is not. The router is not SSH-reachable from the cluster, so any fix is a paste-able uci/nft change for Nikhil."
+
+        # Baseline measured at 0 WAN-input rejects in 24h, so ANY sustained
+        # inbound reject is worth one info line. Severity info: this is a signal
+        # to look, not a page.
+        - alert: RouterWanInputRejects
+          expr: log_alert_value{rule="RouterWanRejects15m"} > 0
+          for: 30m
+          labels:
+            severity: info
+          annotations:
+            summary: "Inbound WAN rejects on the router ({{ $value }} in 15m)"
+            description: "Traffic addressed to the router from the internet was rejected. Usual causes: a port scanner, a stale port-forward being probed, or an IoT device calling home to a closed port. Confirm nothing legitimate is being blocked before changing any rule."
+
+        # Baseline ~1.5 DHCPACK per 15m (248 in 24h). A burst means either many
+        # new devices or a lease/renewal loop - both worth a look.
+        - alert: LanDhcpChurn
+          expr: log_alert_value{rule="LanDhcpAcks15m"} > 50
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $value }} DHCP leases granted in 15m"
+            description: "Far more DHCPACKs than the household baseline. A renewal loop points at a short lease time or a flapping client; a real burst of new leases is a device-join event. Cross-check the leases panel and the hostname map before acting."

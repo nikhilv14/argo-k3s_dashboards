@@ -240,3 +240,28 @@ spec:
         name: "OpenWrt router"
         host: "openwrt"
         group: "network"
+---
+# External DNS: the router probe above proves 192.168.12.1 answers, not that
+# resolution to the internet works. This asks a public resolver the same
+# question, so the pair separates "dnsmasq is broken" from "upstream DNS or the
+# WAN path is broken" - the two have completely different fixes.
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: dns-external
+  namespace: monitoring
+spec:
+  jobName: dns-external
+  module: dns_daemonagent
+  interval: 120s
+  scrapeTimeout: 30s
+  prober:
+    url: blackbox-exporter.monitoring.svc:9115
+  targets:
+    staticConfig:
+      static:
+        - 1.1.1.1
+      labels:
+        name: "Public DNS (1.1.1.1)"
+        host: "wan"
+        group: "network"

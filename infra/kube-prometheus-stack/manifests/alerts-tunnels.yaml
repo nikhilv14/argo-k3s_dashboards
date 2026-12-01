@@ -1,0 +1,90 @@
+# Tunnel and edge-certificate alerts.
+#
+# Metric names below were read off the live endpoint (curl :2000/metrics) after
+# cloudflared was rolled with --metrics, not copied from documentation:
+#   cloudflared_tunnel_ha_connections            gauge, 4 on a healthy 2-replica pair
+#   cloudflared_tunnel_total_requests            counter
+#   cloudflared_tunnel_request_errors            counter
+#   cloudflared_tunnel_concurrent_requests_per_tunnel
+#   cloudflared_tunnel_tunnel_register_success
+# There is no cloudflared_tunnel_response_by_code in this build, so there is no
+# origin-5xx rule - the http_2xx probes on the public hosts cover that path end
+# to end instead.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: alerts-tunnels
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/part-of: kube-prometheus-stack
+spec:
+  groups:
+    - name: network.tunnels
+      rules:
+        # The blindness guard matters here: absent() alone fires while Prometheus
+        # itself is down, which is exactly when this rule would be wrong.
+        - alert: CloudflaredMetricsMissing
+          expr: |
+            absent(cloudflared_tunnel_ha_connections)
+              and on() (count(up) > 20)
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "cloudflared metrics are gone (tunnel health is unobservable)"
+            description: "No cloudflared_* series for 10m while Prometheus is otherwise healthy. Either the pods restarted without --metrics (check the Deployment args in cloudflared/cloudflared.yaml) or the PodMonitor stopped matching. Until this clears, tunnel availability is not being measured - check the edge-https probes as the fallback signal."
+
+        - alert: TunnelNoHAConnections
+          expr: max(cloudflared_tunnel_ha_connections) == 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "No live Cloudflare tunnel connections"
+            description: "Every cloudflared replica reports 0 HA connections, so nothing is fronted by the tunnel. The five edge-https probes will also be failing. Check `kubectl -n base-apps logs deploy/cloudflared` for credential or network errors before restarting - a restart with a bad TUNNEL_TOKEN just loops."
+
+        - alert: TunnelConnectorDegraded
+          expr: min(cloudflared_tunnel_ha_connections) < 2
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "A cloudflared replica has {{ $value }} tunnel connection(s)"
+            description: "One connector is running on fewer than two HA connections. Traffic still flows through the other replica, but a single-node outage now takes the tunnel down. Usually upstream/Cloudflare-side or a node network blip."
+
+        - alert: TunnelRequestErrorRate
+          expr: |
+            sum(rate(cloudflared_tunnel_request_errors[5m]))
+              / sum(rate(cloudflared_tunnel_total_requests[5m])) > 0.05
+            and
+            sum(rate(cloudflared_tunnel_total_requests[5m])) > 0
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Over 5% of tunnel requests are erroring"
+            description: "cloudflared is failing to reach the origin service for >5% of requests. Correlate with the origin's own probe (edge-https) - if that is up, the fault is between cloudflared and the Caddy/dmz hop, not the app."
+
+        - alert: TunnelConnectorRestarting
+          expr: |
+            increase(kube_pod_container_status_restarts_total{namespace="base-apps", container="cloudflared"}[1h]) > 2
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "cloudflared restarted {{ $value }} times in the last hour"
+            description: "Repeated connector restarts usually mean an invalid/rotated TUNNEL_TOKEN or an egress problem on that node. One replica already showed 17 restarts over 12 days before metrics existed, which is why this rule is time-windowed rather than a total."
+
+    - name: network.certs
+      rules:
+        - alert: EdgeCertificateExpiring14d
+          expr: |
+            (certmanager_certificate_expiration_timestamp_seconds - time()) / 86400 < 14
+            and on()
+            (count(up) > 20)
+          for: 1h
+          labels:
+            severity: warning
+          annotations:
+            summary: "Certificate {{ $labels.name }} expires in {{ $value }} days"
+            description: "cert-manager has not renewed this certificate and it is inside 14 days. Check the Certificate object's Ready condition and the ACME/issuer events in the cert-manager namespace; if renewal is blocked the public host 503s the moment it expires."

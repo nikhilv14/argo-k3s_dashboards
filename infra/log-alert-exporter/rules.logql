@@ -32,6 +32,22 @@
     {
       "name": "HomeAssistantJournalVolume",
       "expr": "sum(count_over_time({job=\"systemd-journal\"} [1h]))"
+    },
+    {
+      "name": "RouterRejects15m",
+      "expr": "sum(count_over_time({job=\"syslog\",host=\"OpenWrt\"} |= \"reject \" [15m]))"
+    },
+    {
+      "name": "RouterRejectsYday15m",
+      "expr": "sum(count_over_time({job=\"syslog\",host=\"OpenWrt\"} |= \"reject \" [15m] offset 24h))"
+    },
+    {
+      "name": "RouterWanRejects15m",
+      "expr": "sum(count_over_time({job=\"syslog\",host=\"OpenWrt\"} |= \"reject wan\" [15m]))"
+    },
+    {
+      "name": "LanDhcpAcks15m",
+      "expr": "sum(count_over_time({job=\"syslog\",host=\"OpenWrt\"} |= \"DHCPACK\" [15m]))"
     }
   ]
 }
