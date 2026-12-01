@@ -74,8 +74,13 @@ metadata:
   name: llm-router
   namespace: llm
 spec:
+  # NodePort so the ops agent (dev box, off-cluster) can use the router's
+  # auto rules instead of talking to llama-server directly: 30085 on any node.
+  # The ingress (llm.home) stays for browsers; this is the machine path.
+  type: NodePort
   selector:
     app: llm-router
   ports:
     - port: 8085
       targetPort: 8085
+      nodePort: 30085
