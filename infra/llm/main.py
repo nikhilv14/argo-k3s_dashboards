@@ -301,6 +301,19 @@ async def chat(request: Request):
         body["model"] = model
         upstream_key = API_KEY
 
+    # llama-server honours the chat-template flag and ignores the OpenAI-shaped
+    # reasoning_effort (measured on the same prompt: reasoning_effort=none spent all
+    # 600 tokens thinking, enable_thinking=false answered in 3). Translate for the
+    # LOCAL tier only - the cloud provider gets the body untouched - so a client
+    # pinning "none" actually stops thinking instead of silently burning the budget.
+    if model != "cloud":
+        _effort = str(body.get("reasoning_effort") or "").lower()
+        if _effort in ("none", "minimal"):
+            _kw = body.setdefault("chat_template_kwargs", {})
+            _kw.setdefault("enable_thinking", False)
+            body.pop("reasoning_effort", None)
+            print(f"LOCAL reasoning_effort={_effort} -> chat_template_kwargs={_kw}", flush=True)
+
     headers = {"Content-Type": "application/json"}
     if upstream_key:
         headers["Authorization"] = f"Bearer {upstream_key}"
