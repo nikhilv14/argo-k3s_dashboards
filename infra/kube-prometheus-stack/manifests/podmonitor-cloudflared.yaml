@@ -1,0 +1,32 @@
+# cloudflared tunnel telemetry.
+#
+# The pods run hostNetwork: true, so a pod's IP *is* its node's IP and the
+# containerPort is reachable on the node address. That is why a PodMonitor (not a
+# ServiceMonitor) is the right object: one scrape per replica, no Service needed.
+# cloudflared only serves /metrics when started with --metrics (see
+# ../../cloudflared/cloudflared.yaml); without the flag this target reports down,
+# which is itself the useful signal.
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: cloudflared
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/part-of: cloudflared
+spec:
+  namespaceSelector:
+    matchNames:
+      - base-apps
+  selector:
+    matchLabels:
+      app: cloudflared
+  podMetricsEndpoints:
+    - port: metrics
+      path: /metrics
+      interval: 30s
+      scrapeTimeout: 10s
+      relabelings:
+        # instance = the node the connector runs on, not the pod IP, so a
+        # re-scheduled replica keeps the same identity in the series.
+        - sourceLabels: [__meta_kubernetes_pod_node_name]
+          targetLabel: node
