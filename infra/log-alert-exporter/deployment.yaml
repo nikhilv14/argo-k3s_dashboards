@@ -204,6 +204,22 @@ data:
         {
           "name": "HomeAssistantJournalVolume",
           "expr": "sum(count_over_time({job=\"systemd-journal\"} [1h]))"
+        },
+        {
+          "name": "RouterRejects15m",
+          "expr": "sum(count_over_time({job=\"syslog\",host=\"OpenWrt\"} |= \"reject \" [15m]))"
+        },
+        {
+          "name": "RouterRejectsYday15m",
+          "expr": "sum(count_over_time({job=\"syslog\",host=\"OpenWrt\"} |= \"reject \" [15m] offset 24h))"
+        },
+        {
+          "name": "RouterWanRejects15m",
+          "expr": "sum(count_over_time({job=\"syslog\",host=\"OpenWrt\"} |= \"reject wan\" [15m]))"
+        },
+        {
+          "name": "LanDhcpAcks15m",
+          "expr": "sum(count_over_time({job=\"syslog\",host=\"OpenWrt\"} |= \"DHCPACK\" [15m]))"
         }
       ]
     }
@@ -222,6 +238,8 @@ spec:
       app.kubernetes.io/name: log-alert-exporter
   template:
     metadata:
+      annotations:
+        checksum/rules: 4c776b51cee17353
       labels:
         app.kubernetes.io/name: log-alert-exporter
     spec:
