@@ -1,7 +1,8 @@
 # The coder model runs as a native systemd llama-server inside the GPU VM
-# (k3s-worker-z690, 192.168.12.243:8081) - deliberately NOT a pod: GPU-in-k8s
-# is out of scope for this estate. This Service + EndpointSlice gives the
-# cluster a stable DNS name for it.
+# (k3s-worker-z690, 192.168.12.243:8000, unit llama-local.service) - deliberately
+# NOT a pod: GPU-in-k8s is out of scope for this estate. This Service + EndpointSlice
+# gives the cluster a stable DNS name for it, so clients should use
+# http://llama.llm.svc.cluster.local:8080 and never the node IP:port.
 apiVersion: v1
 kind: Service
 metadata:
@@ -11,7 +12,7 @@ spec:
   ports:
     - name: http
       port: 8080
-      targetPort: 8081
+      targetPort: 8000
       protocol: TCP
 ---
 apiVersion: discovery.k8s.io/v1
@@ -25,7 +26,7 @@ metadata:
 addressType: IPv4
 ports:
   - name: http
-    port: 8081
+    port: 8000
     protocol: TCP
 endpoints:
   - addresses:

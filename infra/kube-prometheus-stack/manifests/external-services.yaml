@@ -38,7 +38,7 @@ data:
           "name": "Local LLM + coder (27B)",
           "host": "k3s-worker-z690",
           "group": "compute",
-          "endpoint": "http://192.168.12.243:8081/v1/models",
+          "endpoint": "http://llama.llm.svc.cluster.local:8080/v1/models",
           "module": "http_2xx",
           "note": "Local 27B on the 5060 Ti + coding-agent backend; qemu/109"
         }
@@ -140,7 +140,7 @@ spec:
   targets:
     staticConfig:
       static:
-        - http://192.168.12.243:8081/v1/models
+        - http://llama.llm.svc.cluster.local:8080/v1/models
       labels:
         name: "Local LLM + coder (27B)"
         host: "k3s-worker-z690"

@@ -20,9 +20,12 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 LITELLM = os.environ.get("LITELLM_BASE", "http://litellm.llm.svc.cluster.local:4000/v1")
 # embeddings: P1000 GPU first, CPU pod if the card/VM stops answering
-CODER_URL = os.environ.get("CODER_URL", "http://192.168.12.243:8081")
+# the local 27B comes through the llama Service so a port change is one edit
+CODER_URL = os.environ.get("CODER_URL", "http://llama.llm.svc.cluster.local:8080")
 # auto mode: local coder only while it is idle and the conversation is short enough
-# to leave room for the reply (n_ctx is 65536, so 54000 leaves ~11k for output)
+# to leave room for the reply (llama-local serves n_ctx 131072 with --parallel 1, so a
+# 54000-token ceiling is conservative on purpose: it keeps a tick from queueing behind
+# another caller and keeps decode time bounded)
 AUTO_MAX_TOKENS = int(os.environ.get("AUTO_MAX_TOKENS", "54000"))
 EMBED_PRIMARY = os.environ.get("EMBED_PRIMARY", "http://192.168.12.245:8090")
 EMBED_FALLBACK = os.environ.get("EMBED_FALLBACK", "http://llm-embed-cpu.llm.svc.cluster.local:8082")

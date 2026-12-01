@@ -30,6 +30,9 @@ spec:
           env:
             - name: LITELLM_BASE
               value: http://litellm.llm.svc.cluster.local:4000/v1
+            # the local 27B, via its Service (never the node IP:port)
+            - name: CODER_URL
+              value: http://llama.llm.svc.cluster.local:8080
             - name: LITELLM_KEY
               value: ""
             - name: CLOUD_MODEL
