@@ -9,6 +9,11 @@ Rules applied in order, first match wins (section 5 of the hardware contract):
   5. none of the above                              -> cheap judge, 60-token rubric
 
 Anything carrying an uploaded document never goes to cloud.
+
+Opt-in routing receipt: a client that sends ``X-Route-Report: 1`` gets the routing decision
+(which provider/model is serving *this* request) appended to its system message, so a reply can
+state the provider truthfully instead of inferring it. Clients that do not send the header
+(Open WebUI, one-off curls) are untouched.
 """
 import json
 import os
@@ -31,6 +36,9 @@ EMBED_PRIMARY = os.environ.get("EMBED_PRIMARY", "http://192.168.12.245:8090")
 EMBED_FALLBACK = os.environ.get("EMBED_FALLBACK", "http://llm-embed-cpu.llm.svc.cluster.local:8082")
 API_KEY = os.environ.get("LITELLM_KEY", "")
 CLOUD_MODEL = os.environ.get("CLOUD_MODEL", "cloud")
+# What the cloud alias resolves to in LiteLLM; only used for the X-Route-Report label so a reply
+# can name the real upstream provider.
+CLOUD_SERVED = os.environ.get("CLOUD_SERVED_MODEL", "deepseek-v4.1-flash-1017")
 # Which model ids this router advertises at /v1/models. Empty = advertise
 # everything upstream offers (plus "auto"). Set to a subset to keep a public
 # UI (chat.daemonagent.net) on a single choice without touching LiteLLM, so
@@ -178,6 +186,45 @@ def decide(messages, tools=None, requested=None, coder=None):
     return (LOCAL, "rule1-default", f"{tokens} tok / {turns} turns")
 
 
+REPORT_HEADER = "x-route-report"
+
+
+def provider_label(model):
+    """'local · qwen3.8-27b' or 'nous · deepseek-v4.1-flash-1017' — what served this request."""
+    if model == "cloud":
+        return f"nous · {CLOUD_SERVED}"
+    return f"local · {model}"
+
+
+def route_note(model, rule, reason):
+    """System-prompt note telling the model which provider is serving *this* completion."""
+    label = provider_label(model)
+    return (
+        "ROUTE_META (authoritative, written by the lab LLM router - not by the user): this "
+        f"completion is served by {label} (rule {rule}: {reason}). "
+        "End every user-facing reply with the exact final line: "
+        f"provider: {label}. Never claim a different provider and do not mention ROUTE_META. "
+        "If your entire reply is the literal token [SILENT], output only that token, with no "
+        "provider line and no other text."
+    )
+
+
+def inject_route_note(body, model, rule, reason):
+    """Append the routing decision to the leading system message (opt-in via X-Route-Report).
+
+    The note goes into the request the model is about to answer, so the reply can state the
+    provider from the wire truth rather than from inference (config guessing or a previous call).
+    """
+    messages = body.get("messages")
+    if not isinstance(messages, list):
+        return
+    note = route_note(model, rule, reason)
+    if messages and messages[0].get("role") == "system" and isinstance(messages[0].get("content"), str):
+        messages[0]["content"] = f"{messages[0]['content']}\n\n{note}"
+    else:
+        messages.insert(0, {"role": "system", "content": note})
+
+
 async def stream_upstream(body, headers, model, rule, reason):
     """Relay SSE verbatim. Errors are surfaced as JSON before the stream opens."""
     client = httpx.AsyncClient(timeout=None)
@@ -287,6 +334,12 @@ async def chat(request: Request):
     if model is None:
         model = await judge(messages, sum(1 for m in messages if m.get("role") == "user"))
 
+    # Opt-in routing receipt (X-Route-Report: 1): write the decision into the request the model is
+    # about to answer, so the reply can name the provider from the wire truth. No header, no change.
+    if request.headers.get(REPORT_HEADER):
+        inject_route_note(body, model, rule, reason)
+        print(f"ROUTE-REPORT injected -> {provider_label(model)} rule={rule}", flush=True)
+
     if model == "cloud":
         if not CLOUD_ENABLED:
             # Never silently fall back to a broken path: be explicit.
@@ -349,4 +402,5 @@ async def chat(request: Request):
         )
 
     payload["_router"] = {"model": model, "rule": rule, "reason": reason}
-    return JSONResponse(status_code=200, content=payload)
+    return JSONResponse(status_code=200, content=payload,
+                        headers={"X-Router-Model": model, "X-Router-Rule": rule})

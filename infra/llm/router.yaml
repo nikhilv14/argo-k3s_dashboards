@@ -37,6 +37,9 @@ spec:
               value: ""
             - name: CLOUD_MODEL
               value: cloud
+            # label used by the opt-in X-Route-Report receipt (what "cloud" really resolves to)
+            - name: CLOUD_SERVED_MODEL
+              value: deepseek-v4.1-flash-1017
             - name: CLOUD_ENABLED
               value: "true"
             # public chat UI (open-webui) offers only this model; empty = all
