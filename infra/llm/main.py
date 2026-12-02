@@ -10,10 +10,12 @@ Rules applied in order, first match wins (section 5 of the hardware contract):
 
 Anything carrying an uploaded document never goes to cloud.
 
-Opt-in routing receipt: a client that sends ``X-Route-Report: 1`` gets the routing decision
-(which provider/model is serving *this* request) appended to its system message, so a reply can
-state the provider truthfully instead of inferring it. Clients that do not send the header
-(Open WebUI, one-off curls) are untouched.
+Opt-in routing receipt: a client that sends ``X-Route-Report: footer`` has the line
+``provider: local · <model>`` (or ``provider: nous · <model>``) appended to its final answer by the
+router itself - deterministic, after the answer and before ``finish_reason``, and never on a bare
+``[SILENT]`` or a tool-call turn. ``X-Route-Report: note`` instead injects the decision into the
+system message so the model can state it. Clients that do not send the header (Open WebUI,
+one-off curls) are untouched.
 """
 import codecs
 import json
