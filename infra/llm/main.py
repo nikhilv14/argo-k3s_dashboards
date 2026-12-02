@@ -15,6 +15,7 @@ Opt-in routing receipt: a client that sends ``X-Route-Report: 1`` gets the routi
 state the provider truthfully instead of inferring it. Clients that do not send the header
 (Open WebUI, one-off curls) are untouched.
 """
+import codecs
 import json
 import os
 import re
@@ -187,6 +188,9 @@ def decide(messages, tools=None, requested=None, coder=None):
 
 
 REPORT_HEADER = "x-route-report"
+# Whole-response silence markers a reporting client may emit. The footer is never appended to one:
+# "[SILENT]" has to reach the client as that exact token or the client posts it as a reply.
+SILENCE_MARKERS = {"[SILENT]", "SILENT", "NO_REPLY", "NO REPLY"}
 
 
 def provider_label(model):
@@ -194,6 +198,16 @@ def provider_label(model):
     if model == "cloud":
         return f"nous · {CLOUD_SERVED}"
     return f"local · {model}"
+
+
+def footer_line(model):
+    """Line the router appends to a reporting client's final answer (X-Route-Report: footer)."""
+    return f"provider: {provider_label(model)}"
+
+
+def is_silence(text):
+    """True for a bare silence marker (whitespace/case tolerant, as the client canonicalises it)."""
+    return " ".join((text or "").strip().upper().split()) in SILENCE_MARKERS
 
 
 def route_note(model, rule, reason):
@@ -225,8 +239,78 @@ def inject_route_note(body, model, rule, reason):
         messages.insert(0, {"role": "system", "content": note})
 
 
-async def stream_upstream(body, headers, model, rule, reason):
-    """Relay SSE verbatim. Errors are surfaced as JSON before the stream opens."""
+def _sse_payload(event):
+    """Parsed JSON of the last ``data:`` line in one SSE event, else None."""
+    payload = None
+    for line in event.replace("\r", "").split("\n"):
+        if not line.startswith("data:"):
+            continue
+        raw = line[5:].strip()
+        if not raw:
+            continue
+        try:
+            payload = json.loads(raw)
+        except ValueError:
+            return None
+    return payload
+
+
+async def stream_with_footer(resp, client, model):
+    """Relay the SSE stream, then append the provider line to the final answer.
+
+    The finish_reason event (and anything after it) is held back until the footer is written, so a
+    client never sees the answer end before the line. Tool-call turns, empty answers and bare
+    silence markers are relayed untouched.
+    """
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    buf = ""
+    text = []
+    held = []
+    saw_tool = False
+    chunk_id, created, upstream_model = "chatcmpl-router", 0, model
+    try:
+        async for raw in resp.aiter_bytes():
+            buf += decoder.decode(raw)
+            while "\n\n" in buf:
+                event, buf = buf.split("\n\n", 1)
+                if held:
+                    held.append(event)
+                    continue
+                payload = _sse_payload(event)
+                choices = (payload or {}).get("choices") or []
+                choice = choices[0] if choices and isinstance(choices[0], dict) else {}
+                delta = choice.get("delta") or {}
+                if delta.get("tool_calls"):
+                    saw_tool = True
+                if isinstance(delta.get("content"), str) and delta["content"]:
+                    text.append(delta["content"])
+                if choice.get("finish_reason"):
+                    held.append(event)
+                    chunk_id = (payload or {}).get("id") or chunk_id
+                    created = (payload or {}).get("created") or created
+                    upstream_model = (payload or {}).get("model") or upstream_model
+                else:
+                    yield event.encode() + b"\n\n"
+        if buf.strip():
+            yield buf.encode()
+        body_text = "".join(text)
+        if held:
+            if not saw_tool and body_text.strip() and not is_silence(body_text):
+                line = {"id": chunk_id, "object": "chat.completion.chunk",
+                        "created": created, "model": upstream_model,
+                        "choices": [{"index": 0, "finish_reason": None,
+                                     "delta": {"content": "\n\n" + footer_line(model)}}]}
+                yield ("data: " + json.dumps(line) + "\n\n").encode()
+            for event in held:
+                yield event.encode() + b"\n\n"
+    finally:
+        await resp.aclose()
+        await client.aclose()
+
+
+async def stream_upstream(body, headers, model, rule, reason, footer=False):
+    """Relay SSE. With footer=True the provider line is appended to the final answer.
+    Errors are surfaced as JSON before the stream opens."""
     client = httpx.AsyncClient(timeout=None)
     req = client.build_request("POST", f"{LITELLM}/chat/completions", headers=headers, json=body)
     try:
@@ -246,6 +330,11 @@ async def stream_upstream(body, headers, model, rule, reason):
         return JSONResponse(status_code=resp.status_code,
                             content={"upstream": payload,
                                      "_router": {"model": model, "rule": rule, "reason": reason}})
+
+    if footer:
+        return StreamingResponse(stream_with_footer(resp, client, model),
+                                 media_type="text/event-stream",
+                                 headers={"X-Router-Model": model, "X-Router-Rule": rule})
 
     async def relay():
         try:
@@ -336,9 +425,15 @@ async def chat(request: Request):
 
     # Opt-in routing receipt (X-Route-Report: 1): write the decision into the request the model is
     # about to answer, so the reply can name the provider from the wire truth. No header, no change.
-    if request.headers.get(REPORT_HEADER):
+    report = (request.headers.get(REPORT_HEADER) or "").strip().lower()
+    footer = report == "footer"
+    if report and not footer:
+        # "note" (or legacy "1"): tell the model which provider is serving it, let it state the line
         inject_route_note(body, model, rule, reason)
-        print(f"ROUTE-REPORT injected -> {provider_label(model)} rule={rule}", flush=True)
+        print(f"ROUTE-REPORT note -> {provider_label(model)} rule={rule}", flush=True)
+    elif footer:
+        # "footer": the router appends the line itself, so no model compliance is needed
+        print(f"ROUTE-REPORT footer -> {provider_label(model)} rule={rule}", flush=True)
 
     if model == "cloud":
         if not CLOUD_ENABLED:
@@ -371,7 +466,7 @@ async def chat(request: Request):
     if upstream_key:
         headers["Authorization"] = f"Bearer {upstream_key}"
     if body.get("stream"):
-        return await stream_upstream(body, headers, model, rule, reason)
+        return await stream_upstream(body, headers, model, rule, reason, footer)
 
     try:
         async with httpx.AsyncClient(timeout=600) as c:
@@ -402,5 +497,11 @@ async def chat(request: Request):
         )
 
     payload["_router"] = {"model": model, "rule": rule, "reason": reason}
+    if footer:
+        message = ((payload.get("choices") or [{}])[0] or {}).get("message") or {}
+        content = message.get("content")
+        if (isinstance(content, str) and content.strip() and not is_silence(content)
+                and not message.get("tool_calls")):
+            message["content"] = content + "\n\n" + footer_line(model)
     return JSONResponse(status_code=200, content=payload,
                         headers={"X-Router-Model": model, "X-Router-Rule": rule})
