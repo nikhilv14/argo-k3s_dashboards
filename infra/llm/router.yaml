@@ -42,16 +42,17 @@ spec:
               value: deepseek-v4.1-flash-1017
             - name: CLOUD_ENABLED
               value: "true"
-            # Which ids the connection advertises to Open WebUI. This is the *base*
-            # layer: every workspace model resolves its base_model_id against this
-            # list, so an id missing here makes its row unusable ("model not found").
-            # cloud      -> the cloud workspace row
-            # qwen3.8-27b-> the local workspace row (was missing, so "Coder 27B" had
-            #               no resolvable base)
-            # "auto" is appended by the router only when it is listed here, so the
-            # Auto row keeps working through its own base id.
+            # Which ids the connection advertises. These are the *base* layer and they
+            # are what the picker shows as technical entries; the workspace rows add
+            # params and capabilities on top.
+            #
+            # Rows do NOT need their base advertised: utils/models.py appends every
+            # custom model regardless and sends its base_model_id as the request's
+            # model id, so "Coder 27B" (base qwen3.8-27b) and "Auto" (base auto) work
+            # while only "cloud" is announced. Advertising all three just duplicated
+            # each row in the picker.
             - name: EXPOSED_MODELS
-              value: "cloud,qwen3.8-27b,auto"
+              value: "cloud"
             # real per-request window of llama-family (-c 12288 --parallel 1);
             # above this the request must go to the coder, not the 4B
             - name: DEEP_MIN_TOKENS
