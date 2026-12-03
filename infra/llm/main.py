@@ -512,7 +512,8 @@ async def chat(request: Request):
               for t in (body.get("tools") or []) if isinstance(t, dict)]
     print(f"ROUTE requested={requested!r} -> {model} rule={rule} ({reason}) "
           f"stream={bool(body.get('stream'))} tools={len(_names)}"
-          f"{('[' + ','.join(_names[:10]) + ']') if _names else ''}",
+          f" gen_image={'generate_image' in _names}"
+          f"{('[' + ','.join(_names) + ']') if _names else ''}",
           flush=True)
 
     if model is None:
