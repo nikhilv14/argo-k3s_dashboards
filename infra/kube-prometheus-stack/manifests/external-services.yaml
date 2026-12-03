@@ -18,11 +18,11 @@ data:
         {
           "id": "comfyui",
           "name": "ComfyUI (image gen)",
-          "host": "gpu-p1000",
+          "host": "k3s-worker-z690",
           "group": "compute",
-          "endpoint": "http://192.168.12.245:8188/",
+          "endpoint": "http://192.168.12.243:8188/system_stats",
           "module": "http_2xx",
-          "note": "Open WebUI image generation backend; VM 114 ubuntu@192.168.12.245"
+          "note": "ComfyUI 0.47.0 / SDXL behind comfy-arb :8188 -> ComfyUI :8189 on the GPU VM; llama.cpp has priority, renders happen in a GPU window. Probe /system_stats: / is the whole UI"
         },
         {
           "id": "embeddings",
@@ -92,10 +92,10 @@ spec:
   targets:
     staticConfig:
       static:
-        - http://192.168.12.245:8188/
+        - http://192.168.12.243:8188/system_stats
       labels:
         name: "ComfyUI (image gen)"
-        host: "gpu-p1000"
+        host: "k3s-worker-z690"
         group: "compute"
 ---
 # Embedding server - llama-embed-gpu.service on VM 114; RAG embeddings for Open WebUI
