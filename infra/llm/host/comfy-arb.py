@@ -260,34 +260,57 @@ async def proxy_http(request):
 
 
 async def proxy_ws(request):
+    """Relay /ws. Open WebUI closes its side as soon as it sees the executing
+    completion event, while ComfyUI still has progress frames in flight; writing
+    those to a closing transport is expected, not an error, so it is swallowed
+    quietly instead of logged as a proxy failure."""
     client = web.WebSocketResponse(max_msg_size=0)
     await client.prepare(request)
     url = COMFY.replace("http://", "ws://").replace("https://", "wss://") + request.path_qs
+
+    def closing(exc):
+        return isinstance(exc, (ConnectionResetError, RuntimeError)) or "closing transport" in str(exc)
+
     try:
         async with _session.ws_connect(url, max_msg_size=0, heartbeat=None) as upstream:
             async def to_upstream():
                 async for msg in client:
-                    if msg.type == WSMsgType.TEXT:
-                        await upstream.send_str(msg.data)
-                    elif msg.type == WSMsgType.BINARY:
-                        await upstream.send_bytes(msg.data)
-                    elif msg.type in (WSMsgType.CLOSE, WSMsgType.ERROR):
+                    if upstream.closed:
                         break
+                    try:
+                        if msg.type == WSMsgType.TEXT:
+                            await upstream.send_str(msg.data)
+                        elif msg.type == WSMsgType.BINARY:
+                            await upstream.send_bytes(msg.data)
+                        elif msg.type in (WSMsgType.CLOSE, WSMsgType.ERROR):
+                            break
+                    except Exception as exc:
+                        if closing(exc):
+                            break
+                        raise
 
             async def to_client():
                 async for msg in upstream:
-                    if msg.type == WSMsgType.TEXT:
-                        await client.send_str(msg.data)
-                    elif msg.type == WSMsgType.BINARY:
-                        await client.send_bytes(msg.data)
-                    elif msg.type in (WSMsgType.CLOSE, WSMsgType.ERROR):
+                    if client.closed:
                         break
+                    try:
+                        if msg.type == WSMsgType.TEXT:
+                            await client.send_str(msg.data)
+                        elif msg.type == WSMsgType.BINARY:
+                            await client.send_bytes(msg.data)
+                        elif msg.type in (WSMsgType.CLOSE, WSMsgType.ERROR):
+                            break
+                    except Exception as exc:
+                        if closing(exc):
+                            break
+                        raise
 
-            await asyncio.gather(to_upstream(), to_client())
+            await asyncio.gather(to_upstream(), to_client(), return_exceptions=True)
     except Exception as exc:
-        log("WS proxy error: %s" % exc)
+        log("WS proxy closed: %s" % exc)
     finally:
-        await client.close()
+        if not client.closed:
+            await client.close()
     return client
 
 
