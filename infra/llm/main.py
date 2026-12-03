@@ -504,9 +504,15 @@ async def chat(request: Request):
     requested = body.get("model")
     coder = await coder_state() if requested in ("auto", "Auto", "coder", "coder-27b", LOCAL) else None
     model, rule, reason = decide(messages, body.get("tools"), requested, coder)
-    # one line per decision: tells us which model the client asked for and what we did
+    # one line per decision: tells us which model the client asked for and what we did.
+    # Tool NAMES are logged, not just a count: with native tool calling the whole
+    # question "did the model have generate_image?" is answered by this line, and a
+    # bare count of 43 does not say whether a given tool was in the set.
+    _names = [(t.get("function") or {}).get("name") or t.get("type", "?")
+              for t in (body.get("tools") or []) if isinstance(t, dict)]
     print(f"ROUTE requested={requested!r} -> {model} rule={rule} ({reason}) "
-          f"stream={bool(body.get('stream'))} tools={len(body.get('tools') or [])}",
+          f"stream={bool(body.get('stream'))} tools={len(_names)}"
+          f"{('[' + ','.join(_names[:10]) + ']') if _names else ''}",
           flush=True)
 
     if model is None:
