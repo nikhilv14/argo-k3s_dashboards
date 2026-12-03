@@ -230,6 +230,12 @@ def decide(messages, tools=None, requested=None, coder=None):
     if requested in ("cloud", "cloud-nous"):
         return ("cloud", "explicit-cloud", "client selected cloud")
     if requested in ("coder", "coder-27b", LOCAL):
+        # A pinned local request during a render window (llama stopped so ComfyUI can
+        # hold the card) would otherwise be a 502 from a closed port. Route it to the
+        # cloud and name the rule, so the failure mode is a slower answer, not an error.
+        if coder == "down":
+            return ("cloud", "coder-down-cloud",
+                    "local coder unreachable (render window or crash); routed to cloud")
         return (LOCAL, "explicit-coder", "client selected the local model")
     tokens = est_tokens(messages, tools)
     turns = sum(1 for m in messages if m.get("role") == "user")
@@ -496,7 +502,7 @@ async def chat(request: Request):
     # image to the vision model; this comment exists so the next reader does not
     # "fix" that by pointing images back at the coder.
     requested = body.get("model")
-    coder = await coder_state() if requested in ("auto", "Auto") else None
+    coder = await coder_state() if requested in ("auto", "Auto", "coder", "coder-27b", LOCAL) else None
     model, rule, reason = decide(messages, body.get("tools"), requested, coder)
     # one line per decision: tells us which model the client asked for and what we did
     print(f"ROUTE requested={requested!r} -> {model} rule={rule} ({reason}) "
