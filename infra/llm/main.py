@@ -87,6 +87,10 @@ ROUTER_EST_TOKENS = Histogram(
     buckets=(256, 1024, 2048, 4096, 8192, 12000, 32000, 54000, 100000))
 ROUTER_STREAM_ABORT = Counter(
     "llm_router_stream_aborts_total", "Streams the client stopped reading", ["model", "rule"])
+# Counts DSML tool-call markup that reached content with no tool_calls alongside it:
+# the serving stack's parser dropped a call the model did emit.
+ROUTER_DSML_UNPARSED = Counter(
+    "llm_router_dsml_unparsed_total", "DSML markup in content with no parsed tool call", ["model"])
 EMBED_BACKEND = Counter(
     "llm_router_embed_backend_total", "Embedding backend outcome", ["backend", "outcome"])
 
@@ -363,18 +367,41 @@ def _scrub_event(event: bytes, stripper):
     return b"\n".join(lines)
 
 
-async def _relay_scrubbed(resp, stripper):
-    """Relay the upstream byte stream with DSML markup removed from content."""
+async def _relay_scrubbed(resp, stripper, model, rule):
+    """Relay the upstream byte stream, cleaning only *duplicate* DSML narration.
+
+    A DSML block in content is either a duplicate of a tool call the parser did
+    emit, or the only trace of a call it dropped. Only the first is noise: when
+    no tool_calls delta was seen, the text is left exactly as the model wrote it
+    and counted in llm_router_dsml_unparsed_total, so a parser failure stays
+    visible instead of being disguised as a normal answer.
+    """
     buf = b""
+    saw_tool = False
+    leak_marked = False
     async for chunk in resp.aiter_raw():
         buf += chunk.replace(b"\r\n", b"\n")
         while b"\n\n" in buf:
             event, buf = buf.split(b"\n\n", 1)
-            out = _scrub_event(event, stripper)
+            if b'"tool_calls"' in event:
+                saw_tool = True
+            out = event
+            if b"DSML" in event:
+                if saw_tool:
+                    out = _scrub_event(event, stripper)
+                elif not leak_marked:
+                    leak_marked = True
+                    ROUTER_DSML_UNPARSED.labels(model).inc()
+                    print(f"DSML-UNPARSED model={model} rule={rule} "
+                          f"upstream emitted tool markup that no parser claimed",
+                          flush=True)
             if out:
                 yield out + b"\n\n"
     if buf:
-        out = _scrub_event(buf, stripper)
+        if b"DSML" in buf and not saw_tool and not leak_marked:
+            ROUTER_DSML_UNPARSED.labels(model).inc()
+            print(f"DSML-UNPARSED model={model} rule={rule} (tail)", flush=True)
+        out = _scrub_event(buf, stripper) if saw_tool else buf
         if out:
             yield out
 
@@ -392,6 +419,7 @@ async def stream_with_footer(resp, client, model, rule, t_open):
     text = []
     held = []
     saw_tool = False
+    leaked = False
     first_sent = False
     completed = False
     chunk_id, created, upstream_model = "chatcmpl-router", 0, model
@@ -413,11 +441,18 @@ async def stream_with_footer(resp, client, model, rule, t_open):
                 if delta.get("tool_calls"):
                     saw_tool = True
                 if isinstance(delta.get("content"), str) and delta["content"]:
-                    clean = stripper.feed(delta["content"])
-                    if clean != delta["content"]:
-                        delta["content"] = clean
-                        if isinstance(payload, dict):
-                            event = "data: " + json.dumps(payload, ensure_ascii=False)
+                    if "DSML" in delta["content"]:
+                        if saw_tool:
+                            clean = stripper.feed(delta["content"])
+                            if clean != delta["content"]:
+                                delta["content"] = clean
+                                if isinstance(payload, dict):
+                                    event = "data: " + json.dumps(payload, ensure_ascii=False)
+                        elif not leaked:
+                            leaked = True
+                            ROUTER_DSML_UNPARSED.labels(model).inc()
+                            print(f"DSML-UNPARSED model={model} rule={rule} "
+                                  f"footer-stream: markup in content, no tool_calls", flush=True)
                     text.append(delta["content"])
                 if choice.get("finish_reason"):
                     held.append(event)
@@ -481,7 +516,7 @@ async def stream_upstream(body, headers, model, rule, reason, footer=False):
         nonlocal first_sent, completed
         stripper = DsmlStripper()
         try:
-            async for chunk in _relay_scrubbed(resp, stripper):
+            async for chunk in _relay_scrubbed(resp, stripper, model, rule):
                 if not first_sent:
                     first_sent = True
                     ROUTER_TTFT.labels(model, rule).observe(time.perf_counter() - t_open)
@@ -672,9 +707,17 @@ async def chat(request: Request):
     # DSML narration in content alongside the structured call.
     _msg = ((payload.get("choices") or [{}])[0] or {}).get("message") or {}
     if isinstance(_msg.get("content"), str) and "DSML" in _msg["content"]:
-        _clean = DsmlStripper().feed(_msg["content"])
-        if _clean != _msg["content"]:
-            _msg["content"] = _clean.strip() or None
+        if _msg.get("tool_calls"):
+            # Narration duplicating a call that was already parsed: noise.
+            _clean = DsmlStripper().feed(_msg["content"])
+            if _clean != _msg["content"]:
+                _msg["content"] = _clean.strip() or None
+        else:
+            # No call alongside it: the parser dropped it. Leave the text alone so
+            # the failure is visible, and count it for the provider report.
+            ROUTER_DSML_UNPARSED.labels(model).inc()
+            print(f"DSML-UNPARSED model={model} rule={rule} non-stream: "
+                  f"content carried markup and tool_calls was empty", flush=True)
     if footer:
         message = ((payload.get("choices") or [{}])[0] or {}).get("message") or {}
         content = message.get("content")
