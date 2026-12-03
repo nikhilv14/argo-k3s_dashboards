@@ -1,0 +1,31 @@
+# NVIDIA GPU metrics for the 5060 Ti in k3s-worker-z690.
+#
+# Why this exists: llama.cpp exports token/request counters but says nothing about
+# VRAM, temperature or power, and Prometheus had no nvidia/DCGM series at all
+# (label index on 2026-12-03 held only pve_*). On a 16 GB card holding ~13.9 GB of
+# weights+KV that is the difference between "decode got slow" and "we ran out of
+# headroom".
+#
+# The exporter runs as nvidia-gpu-exporter.service on the GPU VM itself (it shells
+# out to nvidia-smi), so the target is the node IP, not a Service: it is host
+# telemetry for that one machine, not part of the llama API surface.
+apiVersion: monitoring.coreos.com/v1alpha1
+kind: ScrapeConfig
+metadata:
+  name: nvidia-gpu-z690
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/part-of: external-services
+    release: kube-prometheus-stack   # required: the Prometheus instance selects ScrapeConfigs by this label
+spec:
+  jobName: nvidia-gpu
+  scrapeInterval: 30s
+  scrapeTimeout: 10s
+  metricsPath: /metrics
+  staticConfigs:
+    - targets:
+        - 192.168.12.243:9835
+      labels:
+        name: "RTX 5060 Ti (z690)"
+        host: "k3s-worker-z690"
+        group: "compute"

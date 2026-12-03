@@ -1,0 +1,27 @@
+# Router-level request metrics. llama.cpp exports totals only, so p95 latency and
+# "which rule chose which backend" are invisible from its /metrics; the router sits
+# in front of every chat request and can measure both.
+#
+# The router is in namespace llm but ScrapeConfig is used (rather than a
+# ServiceMonitor) so the namespace selector on the Prometheus instance stays out of
+# the picture and the target is one stable DNS name.
+apiVersion: monitoring.coreos.com/v1alpha1
+kind: ScrapeConfig
+metadata:
+  name: llm-router
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/part-of: external-services
+    release: kube-prometheus-stack
+spec:
+  jobName: llm-router
+  scrapeInterval: 30s
+  scrapeTimeout: 10s
+  metricsPath: /metrics
+  staticConfigs:
+    - targets:
+        - llm-router.llm.svc.cluster.local:8085
+      labels:
+        name: "LLM router (deterministic-first)"
+        host: "k3s"
+        group: "compute"

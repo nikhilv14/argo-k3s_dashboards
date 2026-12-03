@@ -21,10 +21,12 @@ import codecs
 import json
 import os
 import re
+import time
 
 import httpx
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
 
 LITELLM = os.environ.get("LITELLM_BASE", "http://litellm.llm.svc.cluster.local:4000/v1")
 # embeddings: P1000 GPU first, CPU pod if the card/VM stops answering
@@ -61,6 +63,49 @@ PLANNING = re.compile(
 )
 
 app = FastAPI()
+
+# ---- request metrics ------------------------------------------------------------
+# llama.cpp exports totals, not histograms, so p95 latency and "which rule picked
+# which backend" can only be measured here, in front of every chat request.
+# Names are llm_router_* so they never collide with llamacpp:* from the server.
+ROUTER_REQUESTS = Counter(
+    "llm_router_requests_total", "Requests by path and status", ["path", "status"])
+ROUTER_LATENCY = Histogram(
+    "llm_router_request_seconds", "Request duration at the router", ["path"],
+    buckets=(0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 30, 60, 120, 300, 600))
+ROUTER_DECISIONS = Counter(
+    "llm_router_decisions_total", "Routing decisions by model and rule",
+    ["model", "rule", "stream"])
+ROUTER_TTFT = Histogram(
+    "llm_router_ttft_seconds", "Time to first byte from upstream (non-stream: full body)",
+    ["model", "rule"], buckets=(0.1, 0.25, 0.5, 1, 2, 5, 10, 20, 60, 120))
+ROUTER_EST_TOKENS = Histogram(
+    "llm_router_prompt_tokens_estimate", "Estimated prompt tokens per request",
+    buckets=(256, 1024, 2048, 4096, 8192, 12000, 32000, 54000, 100000))
+ROUTER_STREAM_ABORT = Counter(
+    "llm_router_stream_aborts_total", "Streams the client stopped reading", ["model", "rule"])
+EMBED_BACKEND = Counter(
+    "llm_router_embed_backend_total", "Embedding backend outcome", ["backend", "outcome"])
+
+
+@app.middleware("http")
+async def _record_request(request: Request, call_next):
+    path = request.url.path
+    status = "500"
+    started = time.perf_counter()
+    try:
+        response = await call_next(request)
+        status = str(response.status_code)
+        return response
+    finally:
+        if path != "/metrics":   # do not let a scrape pollute the latency series
+            ROUTER_REQUESTS.labels(path, status).inc()
+            ROUTER_LATENCY.labels(path).observe(time.perf_counter() - started)
+
+
+@app.get("/metrics")
+def metrics():
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 
 def est_tokens(messages, tools=None):
@@ -257,7 +302,7 @@ def _sse_payload(event):
     return payload
 
 
-async def stream_with_footer(resp, client, model):
+async def stream_with_footer(resp, client, model, rule, t_open):
     """Relay the SSE stream, then append the provider line to the final answer.
 
     The finish_reason event (and anything after it) is held back until the footer is written, so a
@@ -269,9 +314,14 @@ async def stream_with_footer(resp, client, model):
     text = []
     held = []
     saw_tool = False
+    first_sent = False
+    completed = False
     chunk_id, created, upstream_model = "chatcmpl-router", 0, model
     try:
         async for raw in resp.aiter_bytes():
+            if not first_sent:
+                first_sent = True
+                ROUTER_TTFT.labels(model, rule).observe(time.perf_counter() - t_open)
             buf += decoder.decode(raw)
             while "\n\n" in buf:
                 event, buf = buf.split("\n\n", 1)
@@ -305,7 +355,10 @@ async def stream_with_footer(resp, client, model):
                 yield ("data: " + json.dumps(line) + "\n\n").encode()
             for event in held:
                 yield event.encode() + b"\n\n"
+        completed = True
     finally:
+        if not completed:
+            ROUTER_STREAM_ABORT.labels(model, rule).inc()
         await resp.aclose()
         await client.aclose()
 
@@ -315,6 +368,9 @@ async def stream_upstream(body, headers, model, rule, reason, footer=False):
     Errors are surfaced as JSON before the stream opens."""
     client = httpx.AsyncClient(timeout=None)
     req = client.build_request("POST", f"{LITELLM}/chat/completions", headers=headers, json=body)
+    first_sent = False
+    completed = False
+    t_open = time.perf_counter()
     try:
         resp = await client.send(req, stream=True)
     except httpx.HTTPError as exc:
@@ -334,15 +390,23 @@ async def stream_upstream(body, headers, model, rule, reason, footer=False):
                                      "_router": {"model": model, "rule": rule, "reason": reason}})
 
     if footer:
-        return StreamingResponse(stream_with_footer(resp, client, model),
+        return StreamingResponse(stream_with_footer(resp, client, model, rule, t_open),
                                  media_type="text/event-stream",
                                  headers={"X-Router-Model": model, "X-Router-Rule": rule})
 
     async def relay():
+        nonlocal first_sent, completed
         try:
             async for chunk in resp.aiter_raw():
+                if not first_sent:
+                    first_sent = True
+                    ROUTER_TTFT.labels(model, rule).observe(time.perf_counter() - t_open)
                 yield chunk
+            completed = True
         finally:
+            if not completed:
+                # client went away: llama-server still finishes that generation
+                ROUTER_STREAM_ABORT.labels(model, rule).inc()
             await resp.aclose()
             await client.aclose()
 
@@ -397,11 +461,14 @@ async def embeddings(request: Request):
             async with httpx.AsyncClient(timeout=120) as c:
                 r = await c.post(f"{base}/v1/embeddings", content=raw, headers=headers)
             if r.status_code == 200:
+                EMBED_BACKEND.labels(name, "ok").inc()
                 if name == "cpu":
                     print("EMBED fallback used (gpu unavailable)", flush=True)
                 return JSONResponse(r.json(), headers={"X-Embed-Backend": name})
+            EMBED_BACKEND.labels(name, f"http_{r.status_code}").inc()
             print(f"EMBED {name} -> HTTP {r.status_code}", flush=True)
         except Exception as e:
+            EMBED_BACKEND.labels(name, "error").inc()
             print(f"EMBED {name} -> {type(e).__name__}: {str(e)[:80]}", flush=True)
     return JSONResponse({"error": "all embedding backends failed"}, status_code=503)
 
@@ -436,6 +503,13 @@ async def chat(request: Request):
     elif footer:
         # "footer": the router appends the line itself, so no model compliance is needed
         print(f"ROUTE-REPORT footer -> {provider_label(model)} rule={rule}", flush=True)
+
+    # Count the decision and the payload size before any upstream call: a request
+    # that then fails still tells you which rule fired and how big it was.
+    stream = bool(body.get("stream"))
+    ROUTER_DECISIONS.labels(model or "unknown", rule, str(stream)).inc()
+    ROUTER_EST_TOKENS.observe(est_tokens(messages, body.get("tools")))
+    t_start = time.perf_counter()
 
     if model == "cloud":
         if not CLOUD_ENABLED:
@@ -498,6 +572,9 @@ async def chat(request: Request):
                      "_router": {"model": model, "rule": rule, "reason": reason}},
         )
 
+    # Non-streaming: there is no first byte to time separately, so this is the
+    # body latency — the same number a bursty client actually waits for.
+    ROUTER_TTFT.labels(model, rule).observe(time.perf_counter() - t_start)
     payload["_router"] = {"model": model, "rule": rule, "reason": reason}
     if footer:
         message = ((payload.get("choices") or [{}])[0] or {}).get("message") or {}
