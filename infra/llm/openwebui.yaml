@@ -39,8 +39,15 @@ spec:
         - name: open-webui
           # Pinned, not :main. A floating tag plus a cached old digest let an image that did
           # not know the DB's alembic revision (9f6c2a8d1b43, added in v0.13.1) boot-loop on
-          # "Can't locate revision identified by ...". Bump deliberately: v0.13.4.
-          image: ghcr.io/open-webui/open-webui:v0.13.4
+          # "Can't locate revision identified by ...". Bump deliberately: v0.13.5.
+          #
+          # v0.13.5 stores each chat message separately and CONVERTS EXISTING HISTORY at
+          # startup (batched, resumable). Old and new formats are incompatible, so the
+          # rollback is "restore the pre-upgrade snapshot", not "put the old tag back":
+          #   /app/backend/data/webui.db.pre-v0.13.5-20261203T222709Z    (in the PVC)
+          #   ~/backups/openwebui/webui.db.pre-v0.13.5-20261203T222709Z  (dev box, 0600)
+          # Both verified with pragma integrity_check before the bump.
+          image: ghcr.io/open-webui/open-webui:v0.13.5
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8080
