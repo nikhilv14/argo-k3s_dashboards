@@ -16,6 +16,8 @@ configMapGenerator:
   - name: llm-router-code
     files:
       - main.py
+      # dsml.py strips the model's native tool-call markup from content
+      - dsml.py
   - name: litellm-config
     files:
       # key name matters: the container reads /etc/litellm/config.yaml

@@ -26,6 +26,7 @@ import re
 import time
 
 import httpx
+from dsml import DsmlStripper
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
@@ -321,6 +322,63 @@ def _sse_payload(event):
     return payload
 
 
+def _scrub_event(event: bytes, stripper):
+    """Strip DSML narration from one SSE event. Returns b"" to drop the event.
+
+    Only events that mention DSML are parsed; everything else is relayed as-is,
+    so the cost on a normal turn is one substring check per event.
+    """
+    if b"DSML" not in event:
+        return event
+    lines = []
+    for line in event.split(b"\n"):
+        if not line.startswith(b"data:") or b"DSML" not in line:
+            lines.append(line)
+            continue
+        head, _, payload = line.partition(b"data:")
+        payload = payload.strip()
+        try:
+            obj = json.loads(payload)
+        except ValueError:
+            lines.append(line)
+            continue
+        changed = False
+        for choice in obj.get("choices") or []:
+            delta = choice.get("delta") if isinstance(choice, dict) else None
+            if isinstance(delta, dict) and isinstance(delta.get("content"), str):
+                clean = stripper.feed(delta["content"])
+                if clean != delta["content"]:
+                    delta["content"] = clean
+                    changed = True
+        if not changed:
+            lines.append(line)
+            continue
+        # An event that carried nothing but markup has no reason to be sent.
+        keep = any((c.get("delta") or {}).get("content")
+                   or (c.get("delta") or {}).get("tool_calls")
+                   or c.get("finish_reason")
+                   for c in (obj.get("choices") or []) if isinstance(c, dict))
+        if keep:
+            lines.append(head + b"data: " + json.dumps(obj, ensure_ascii=False).encode())
+    return b"\n".join(lines)
+
+
+async def _relay_scrubbed(resp, stripper):
+    """Relay the upstream byte stream with DSML markup removed from content."""
+    buf = b""
+    async for chunk in resp.aiter_raw():
+        buf += chunk.replace(b"\r\n", b"\n")
+        while b"\n\n" in buf:
+            event, buf = buf.split(b"\n\n", 1)
+            out = _scrub_event(event, stripper)
+            if out:
+                yield out + b"\n\n"
+    if buf:
+        out = _scrub_event(buf, stripper)
+        if out:
+            yield out
+
+
 async def stream_with_footer(resp, client, model, rule, t_open):
     """Relay the SSE stream, then append the provider line to the final answer.
 
@@ -329,6 +387,7 @@ async def stream_with_footer(resp, client, model, rule, t_open):
     silence markers are relayed untouched.
     """
     decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    stripper = DsmlStripper()
     buf = ""
     text = []
     held = []
@@ -354,6 +413,11 @@ async def stream_with_footer(resp, client, model, rule, t_open):
                 if delta.get("tool_calls"):
                     saw_tool = True
                 if isinstance(delta.get("content"), str) and delta["content"]:
+                    clean = stripper.feed(delta["content"])
+                    if clean != delta["content"]:
+                        delta["content"] = clean
+                        if isinstance(payload, dict):
+                            event = "data: " + json.dumps(payload, ensure_ascii=False)
                     text.append(delta["content"])
                 if choice.get("finish_reason"):
                     held.append(event)
@@ -415,8 +479,9 @@ async def stream_upstream(body, headers, model, rule, reason, footer=False):
 
     async def relay():
         nonlocal first_sent, completed
+        stripper = DsmlStripper()
         try:
-            async for chunk in resp.aiter_raw():
+            async for chunk in _relay_scrubbed(resp, stripper):
                 if not first_sent:
                     first_sent = True
                     ROUTER_TTFT.labels(model, rule).observe(time.perf_counter() - t_open)
@@ -603,6 +668,13 @@ async def chat(request: Request):
     # body latency — the same number a bursty client actually waits for.
     ROUTER_TTFT.labels(model, rule).observe(time.perf_counter() - t_start)
     payload["_router"] = {"model": model, "rule": rule, "reason": reason}
+    # Same cleanup as the streaming path: a tool-call turn may carry the model's
+    # DSML narration in content alongside the structured call.
+    _msg = ((payload.get("choices") or [{}])[0] or {}).get("message") or {}
+    if isinstance(_msg.get("content"), str) and "DSML" in _msg["content"]:
+        _clean = DsmlStripper().feed(_msg["content"])
+        if _clean != _msg["content"]:
+            _msg["content"] = _clean.strip() or None
     if footer:
         message = ((payload.get("choices") or [{}])[0] or {}).get("message") or {}
         content = message.get("content")
