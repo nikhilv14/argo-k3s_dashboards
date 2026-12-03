@@ -1,0 +1,21 @@
+[Unit]
+Description=ComfyUI (SDXL on the 5060 Ti; fronted by comfy-arb on :8188)
+Documentation=https://github.com/comfyanonymous/ComfyUI
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/opt/comfy/ComfyUI
+Environment=PYTHONUNBUFFERED=1
+# Bind to loopback only: the arbiter is the sole front door, and it is the thing
+# that opens a GPU window. Exposing ComfyUI directly would let a client render
+# into a card still held by llama.cpp.
+ExecStart=/opt/comfy/venv312/bin/python main.py --listen 127.0.0.1 --port 8189 --disable-auto-launch
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

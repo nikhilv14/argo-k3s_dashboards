@@ -95,6 +95,55 @@ spec:
             # is what makes the central RAG corpus tool available in new chats.
             - name: DEFAULT_MODELS
               value: cloud-nous
+            # ---- image generation (ComfyUI on the 5060 Ti) -------------------
+            # Open WebUI is the primary client. It talks to comfy-arb on :8188, not
+            # to ComfyUI directly: the arbiter is what waits for the local LLM to go
+            # idle, stops it, and hands the card over (llama.cpp has priority).
+            - name: ENABLE_IMAGE_GENERATION
+              value: "true"
+            - name: IMAGE_GENERATION_ENGINE
+              value: comfyui
+            - name: COMFYUI_BASE_URL
+              value: http://192.168.12.243:8188
+            - name: IMAGE_GENERATION_MODEL
+              value: sd_xl_base_1.0.safetensors
+            - name: IMAGE_SIZE
+              value: 1024x1024
+            - name: IMAGE_STEPS
+              value: "28"
+            # Prompt generation goes to the task model (TASK_MODEL=cloud above), i.e.
+            # through the router to LiteLLM/Nous - never to the local 27B, which would
+            # cost a 27B forward pass and hold the card the render needs.
+            - name: ENABLE_IMAGE_PROMPT_GENERATION
+              value: "true"
+            # SDXL 1024, 28 steps, dpmpp_2m/karras. The built-in default template is
+            # SD1.5-shaped (512x512, cfg 8, ckpt model.safetensors) and would fail
+            # with "value not in list" on ckpt_name.
+            - name: COMFYUI_WORKFLOW
+              value: |
+                {
+                  "3": {"inputs": {"seed": 0, "steps": 28, "cfg": 7, "sampler_name": "dpmpp_2m", "scheduler": "karras", "denoise": 1, "model": ["4", 0], "positive": ["6", 0], "negative": ["7", 0], "latent_image": ["5", 0]}, "class_type": "KSampler"},
+                  "4": {"inputs": {"ckpt_name": "sd_xl_base_1.0.safetensors"}, "class_type": "CheckpointLoaderSimple"},
+                  "5": {"inputs": {"width": 1024, "height": 1024, "batch_size": 1}, "class_type": "EmptyLatentImage"},
+                  "6": {"inputs": {"text": "", "clip": ["4", 1]}, "class_type": "CLIPTextEncode"},
+                  "7": {"inputs": {"text": "", "clip": ["4", 1]}, "class_type": "CLIPTextEncode"},
+                  "8": {"inputs": {"samples": ["3", 0], "vae": ["4", 2]}, "class_type": "VAEDecode"},
+                  "9": {"inputs": {"filename_prefix": "webui", "images": ["8", 0]}, "class_type": "SaveImage"}
+                }
+            # The mapping is how prompt/seed/steps reach the graph; without it the
+            # workflow renders its placeholder text.
+            - name: COMFYUI_WORKFLOW_NODES
+              value: |
+                [
+                  {"type": "model", "node_ids": ["4"], "key": "ckpt_name"},
+                  {"type": "prompt", "node_ids": ["6"], "key": "text"},
+                  {"type": "negative_prompt", "node_ids": ["7"], "key": "text"},
+                  {"type": "width", "node_ids": ["5"], "key": "width"},
+                  {"type": "height", "node_ids": ["5"], "key": "height"},
+                  {"type": "n", "node_ids": ["5"], "key": "batch_size"},
+                  {"type": "steps", "node_ids": ["3"], "key": "steps"},
+                  {"type": "seed", "node_ids": ["3"], "key": "seed"}
+                ]
             # Web search was embedding every fetched page into a per-user vector
             # collection (web-search-<user>-...), which pinned the bge-m3 CPU server at
             # ~5.7 cores for minutes after each search. Bypass it: inject the text
