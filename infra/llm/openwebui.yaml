@@ -106,36 +106,42 @@ spec:
             - name: COMFYUI_BASE_URL
               value: http://192.168.12.243:8188
             - name: IMAGE_GENERATION_MODEL
-              value: sd_xl_base_1.0.safetensors
+              value: ming_image_0.2_design_int8_convrot.safetensors
             - name: IMAGE_SIZE
               value: 1024x1024
             - name: IMAGE_STEPS
-              value: "28"
+              value: "12"
             # Prompt generation goes to the task model (TASK_MODEL=cloud above), i.e.
             # through the router to LiteLLM/Nous - never to the local 27B, which would
             # cost a 27B forward pass and hold the card the render needs.
             - name: ENABLE_IMAGE_PROMPT_GENERATION
               value: "true"
-            # SDXL 1024, 28 steps, dpmpp_2m/karras. The built-in default template is
-            # SD1.5-shaped (512x512, cfg 8, ckpt model.safetensors) and would fail
-            # with "value not in list" on ckpt_name.
+            # Ming-Image 0.2 Design (inclusionAI, MIT), 12 steps at cfg 1.0.
+            # Not SDXL-shaped: the DiT, text encoder and VAE are three separate loaders,
+            # the latent is the 16-channel SD3 one, and the sampler is CFG-free. The
+            # built-in default template would fail on ckpt_name ("value not in list").
+            # Stored on local disk (not the NAS) so the first render after a restart is
+            # 5s rather than 146s: NFS costs ~2.4 min once the page cache is cold.
             - name: COMFYUI_WORKFLOW
               value: |
                 {
-                  "3": {"inputs": {"seed": 0, "steps": 28, "cfg": 7, "sampler_name": "dpmpp_2m", "scheduler": "karras", "denoise": 1, "model": ["4", 0], "positive": ["6", 0], "negative": ["7", 0], "latent_image": ["5", 0]}, "class_type": "KSampler"},
-                  "4": {"inputs": {"ckpt_name": "sd_xl_base_1.0.safetensors"}, "class_type": "CheckpointLoaderSimple"},
-                  "5": {"inputs": {"width": 1024, "height": 1024, "batch_size": 1}, "class_type": "EmptyLatentImage"},
-                  "6": {"inputs": {"text": "", "clip": ["4", 1]}, "class_type": "CLIPTextEncode"},
-                  "7": {"inputs": {"text": "", "clip": ["4", 1]}, "class_type": "CLIPTextEncode"},
-                  "8": {"inputs": {"samples": ["3", 0], "vae": ["4", 2]}, "class_type": "VAEDecode"},
-                  "9": {"inputs": {"filename_prefix": "webui", "images": ["8", 0]}, "class_type": "SaveImage"}
+                  "3": {"inputs": {"seed": 0, "steps": 12, "cfg": 1.0, "sampler_name": "euler", "scheduler": "simple", "denoise": 1, "model": ["4", 0], "positive": ["6", 0], "negative": ["7", 0], "latent_image": ["5", 0]}, "class_type": "KSampler"},
+                  "4": {"inputs": {"unet_name": "ming_image_0.2_design_int8_convrot.safetensors", "weight_dtype": "default"}, "class_type": "UNETLoader"},
+                  "5": {"inputs": {"width": 1024, "height": 1024, "batch_size": 1}, "class_type": "EmptySD3LatentImage"},
+                  "6": {"inputs": {"text": "", "clip": ["10", 0]}, "class_type": "CLIPTextEncode"},
+                  "7": {"inputs": {"text": "", "clip": ["10", 0]}, "class_type": "CLIPTextEncode"},
+                  "8": {"inputs": {"samples": ["3", 0], "vae": ["11", 0]}, "class_type": "VAEDecode"},
+                  "9": {"inputs": {"filename_prefix": "webui", "images": ["8", 0]}, "class_type": "SaveImage"},
+                  "10": {"inputs": {"clip_name": "ming_image_0.2_ling_mini_2.0_w4a8.safetensors", "type": "lumina2"}, "class_type": "CLIPLoader"},
+                  "11": {"inputs": {"vae_name": "ming_image_vae_bf16.safetensors"}, "class_type": "VAELoader"}
                 }
             # The mapping is how prompt/seed/steps reach the graph; without it the
-            # workflow renders its placeholder text.
+            # workflow renders its placeholder text. "model" writes IMAGE_GENERATION_MODEL
+            # into the UNETLoader, so swapping models is one env value, not a new graph.
             - name: COMFYUI_WORKFLOW_NODES
               value: |
                 [
-                  {"type": "model", "node_ids": ["4"], "key": "ckpt_name"},
+                  {"type": "model", "node_ids": ["4"], "key": "unet_name"},
                   {"type": "prompt", "node_ids": ["6"], "key": "text"},
                   {"type": "negative_prompt", "node_ids": ["7"], "key": "text"},
                   {"type": "width", "node_ids": ["5"], "key": "width"},
@@ -185,8 +191,8 @@ spec:
               value: "30"
             - name: RAG_RERANKING_MODEL
               value: bge-reranker-v2-m3
-            # Image generation removed with the ComfyUI purge; legacy tool
-            # call formatting is kept for the remaining tools.
+            # Per-model function_calling lives on the Workspace rows (native); this is the
+            # fallback for models without a row.
             - name: DEFAULT_MODEL_PARAMS
               value: '{"function_calling": "legacy"}'
           volumeMounts:
