@@ -57,19 +57,28 @@ spec:
             description: "The target is gone from discovery while the rest of the cluster is still scraped — check the ScrapeConfig and the manual EndpointSlice for Service llama in namespace llm."
 
         # The failure mode that liveness probes cannot see: prefill stays fast while
-        # decode collapses when layers spill to CPU. 12 tok/s is ~2.4x below the
-        # 28.6 baseline.
+        # decode collapses when layers spill to CPU. 12 tok/s is ~2x below the 25 tok/s
+        # a 10m counter window reports while healthy.
+        #
+        # Do NOT alert on llamacpp:predicted_tokens_seconds. It is a per-request gauge
+        # that reads 0 from the moment a request takes the slot until it FINISHES, so
+        # "gauge < 12 and requests_processing > 0" fires for any request that has not
+        # just completed a generation: measured 19 minutes of firing on 2026-12-02 while
+        # real decode was 18 tok/s. The two counters below advance only with real decode,
+        # so their ratio is immune to idle time and to prefill.
         - alert: LlamaDecodeCollapsed
           expr: |
-            (llamacpp:predicted_tokens_seconds < 12)
-              and on() (llamacpp:requests_processing > 0)
+            (rate(llamacpp:tokens_predicted_total[10m])
+              / clamp_min(rate(llamacpp:tokens_predicted_seconds_total[10m]), 1e-9)
+            ) < 12
+              and on(instance) (rate(llamacpp:tokens_predicted_seconds_total[5m]) > 0)
           for: 5m
           labels:
             severity: warning
             component: llm
           annotations:
-            summary: "local 27B decode below 12 tok/s while serving"
-            description: "Decode is {{ $value | printf \"%.1f\" }} tok/s against a 28.6 tok/s baseline. Usual causes: layers pushed to CPU (VRAM pressure from a co-resident model), thermal throttle, or a larger -c than the card can hold."
+            summary: "local 27B decode below 12 tok/s while decoding"
+            description: "Decode is {{ $value | printf \"%.1f\" }} tok/s of decode time over a 10m counter window (healthy: 16-25, per-request peak 28.6). Usual causes: layers pushed to CPU (VRAM pressure from a co-resident model), thermal throttle, or a larger -c than the card can hold."
 
         # With --parallel 1 any concurrency is a queue; a request waiting is a
         # capacity statement, not a blip.
