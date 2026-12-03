@@ -2,13 +2,15 @@
 
 Rules applied in order, first match wins (section 5 of the hardware contract):
   1. < ~2K tokens, no attachment, <= 3 turns        -> coder (only local tier)
-  2. >= 2K tokens, or a document/page upload,
-     or >= 4 turns                                  -> coder (5060 Ti, 27B)
+  2. an image (any size)                            -> cloud (vision model)
+     a document/page upload, or >= 4 turns          -> coder (5060 Ti, 27B)
   3. >= 12K tokens, or planning keywords            -> coder, deep settings
   4. >= 32K tokens, or explicit user request        -> cloud (OpenRouter)
   5. none of the above                              -> cheap judge, 60-token rubric
 
-Anything carrying an uploaded document never goes to cloud.
+Images go to the cloud model (text+image->text): the local tier has no multimodal
+projector, and adding one at 128k would cost prefill time and VRAM headroom. A
+text-extracted document upload still stays local.
 
 Opt-in routing receipt: a client that sends ``X-Route-Report: footer`` has the line
 ``provider: local · <model>`` (or ``provider: nous · <model>``) appended to its final answer by the
@@ -203,7 +205,19 @@ def decide(messages, tools=None, requested=None, coder=None):
     An explicit model choice wins: if the caller asked for "cloud" or "coder"
     (Open WebUI's model picker), honour it instead of re-deciding. The
     deterministic rules only apply to requests that do not name a model.
+
+    One exception to "explicit wins": an image cannot be served by the local tier
+    at all (no projector), so a picture is routed to the cloud vision model even
+    when the client pinned the local model. The rule name records the override.
     """
+    kind = attachment_kind(messages)
+    if kind == "image" and requested not in ("cloud", "cloud-nous"):
+        # The local tier has no multimodal projector, so an image cannot be served
+        # there at all; it goes to the cloud model (text+image->text) instead.
+        why = ("images go to the vision model")
+        if requested in ("coder", "coder-27b", LOCAL):
+            why = "explicit local choice cannot be served without a projector"
+        return ("cloud", "rule2-image-cloud", why)
     if requested in ("auto", "Auto"):
         tokens = est_tokens(messages, tools)
         if tokens > AUTO_MAX_TOKENS:
@@ -219,12 +233,11 @@ def decide(messages, tools=None, requested=None, coder=None):
         return (LOCAL, "explicit-coder", "client selected the local model")
     tokens = est_tokens(messages, tools)
     turns = sum(1 for m in messages if m.get("role") == "user")
-    attached = has_attachment(messages)
     text = " ".join(m.get("content") for m in messages if isinstance(m.get("content"), str))
 
-    if attached:
-        # uploads stay local, always
-        return (LOCAL, "rule2-attachment", f"{tokens} tok with attachment")
+    if kind == "file":
+        # Text-extracted uploads stay local: no projector needed, nothing leaves the box.
+        return (LOCAL, "rule2-file-local", f"{tokens} tok with file")
     if tokens >= CLOUD_TOKENS or explicit_cloud(messages):
         return ("cloud", "rule4-cloud", f"{tokens} tok or explicit request")
     if tokens >= DEEP_TOKENS or PLANNING.search(text):
@@ -478,9 +491,10 @@ async def chat(request: Request):
     body = await request.json()
     messages = body.get("messages", [])
 
-    # The coder runs with an mmproj projector (llama-coder.service on the GPU VM), so
-    # pictures are routed locally. If that projector is ever removed, this path will
-    # surface the upstream error verbatim rather than silently guessing.
+    # Pictures are never sent to the local tier: there is no projector on it, and
+    # adding one at 128k costs prefill time and VRAM headroom. decide() routes every
+    # image to the vision model; this comment exists so the next reader does not
+    # "fix" that by pointing images back at the coder.
     requested = body.get("model")
     coder = await coder_state() if requested in ("auto", "Auto") else None
     model, rule, reason = decide(messages, body.get("tools"), requested, coder)
