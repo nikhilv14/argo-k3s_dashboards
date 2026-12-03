@@ -43,6 +43,18 @@ lock_handle = None
 watchdog_task = None
 _session = None
 
+# Prometheus state, rendered by /metrics in the text exposition format so the
+# arbiter needs no prometheus_client (it runs on the system python, no venv).
+STARTED_AT = time.time()
+STATS = {
+    "windows_total": 0,
+    "llama_stops_total": 0,
+    "prompts_total": 0,
+    "busy_refusals_total": 0,
+    "last_window_seconds": 0.0,
+}
+window_open_since = None
+
 
 def log(msg):
     print(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()) + " comfy-arb: " + str(msg), flush=True)
@@ -169,6 +181,7 @@ async def open_window():
     if not await wait_idle():
         return "llama-busy"
     log("llama idle %ss — stopping %s" % (IDLE_SECONDS, LLAMA_UNIT))
+    STATS["llama_stops_total"] += 1
     run(["systemctl", "stop", LLAMA_UNIT], timeout=60)
     if not await wait_vram_below(VRAM_FREE_MIB):
         log("ERROR: VRAM %s MiB after stop; restoring" % vram_used())
@@ -179,6 +192,10 @@ async def open_window():
 
 
 async def close_window():
+    global window_open_since
+    if window_open_since:
+        STATS["last_window_seconds"] = round(time.time() - window_open_since, 1)
+        window_open_since = None
     try:
         async with _session.post(COMFY + "/free",
                                  json={"unload_models": True, "free_memory": True},
@@ -223,13 +240,81 @@ def ensure_watchdog():
         watchdog_task = asyncio.ensure_future(_watchdog())
 
 
+async def metrics(_request):
+    """Prometheus text exposition, scraped as job="comfyui-arb".
+
+    ComfyUI itself has no /metrics (404), so the numbers that matter for this box are
+    assembled here: window state (the thing that decides whether llama.cpp or ComfyUI
+    owns the card) plus whatever /queue and /system_stats report right now.
+    """
+    up, running, pending = 1, -1, -1
+    vram_total = vram_free = ram_total = ram_free = 0
+    try:
+        async with _session.get(COMFY + "/queue", timeout=ClientTimeout(total=3)) as r:
+            queue = await r.json()
+        running = len(queue.get("queue_running") or [])
+        pending = len(queue.get("queue_pending") or [])
+    except Exception:
+        up = 0
+    try:
+        async with _session.get(COMFY + "/system_stats",
+                                timeout=ClientTimeout(total=3)) as r:
+            stats = await r.json()
+        system = stats.get("system") or {}
+        ram_total = int(system.get("ram_total") or 0)
+        ram_free = int(system.get("ram_free") or 0)
+        for dev in stats.get("devices") or []:
+            vram_total += int(dev.get("vram_total") or 0)
+            vram_free += int(dev.get("vram_free") or 0)
+    except Exception:
+        pass
+
+    def g(name, help_, value):
+        return ["# HELP %s %s" % (name, help_), "# TYPE %s gauge" % name, "%s %s" % (name, value)]
+
+    def c(name, help_, value):
+        return ["# HELP %s %s" % (name, help_), "# TYPE %s counter" % name, "%s %s" % (name, value)]
+
+    lines = []
+    lines += g("comfy_arb_up", "ComfyUI reachable from the arbiter", up)
+    lines += g("comfy_arb_window_open", "GPU window currently held for ComfyUI",
+               1 if window_open_since else 0)
+    lines += g("comfy_arb_window_seconds", "Age of the current window",
+               round(time.time() - window_open_since, 1) if window_open_since else 0)
+    lines += g("comfy_arb_last_window_seconds", "Duration of the previous window",
+               STATS["last_window_seconds"])
+    lines += c("comfy_arb_windows_total", "Windows opened since arbiter start",
+               STATS["windows_total"])
+    lines += c("comfy_arb_llama_stops_total", "Times llama.cpp was stopped for a render",
+               STATS["llama_stops_total"])
+    lines += c("comfy_arb_prompts_total", "Renders queued through the arbiter",
+               STATS["prompts_total"])
+    lines += c("comfy_arb_busy_refusals_total", "Renders refused because llama.cpp was busy",
+               STATS["busy_refusals_total"])
+    lines += g("comfy_arb_queue_running", "ComfyUI executions running", running)
+    lines += g("comfy_arb_queue_pending", "ComfyUI executions queued", pending)
+    lines += g("comfy_arb_vram_total_bytes", "GPU VRAM total as reported by ComfyUI", vram_total)
+    lines += g("comfy_arb_vram_free_bytes", "GPU VRAM free", vram_free)
+    lines += g("comfy_arb_ram_total_bytes", "Host RAM total", ram_total)
+    lines += g("comfy_arb_ram_free_bytes", "Host RAM free", ram_free)
+    lines += g("comfy_arb_uptime_seconds", "Arbiter uptime", round(time.time() - STARTED_AT, 1))
+    return web.Response(text="\n".join(lines) + "\n", content_type="text/plain")
+
+
 async def proxy_http(request):
+    global window_open_since
     if request.method == "POST" and request.path.rstrip("/") == "/prompt":
+        STATS["prompts_total"] += 1
         async with window_guard:
             if llama_active():
                 if acquire_lock():
                     reason = await open_window()
                     log("window %s" % reason)
+                    if reason == "opened":
+                        STATS["windows_total"] += 1
+                        window_open_since = time.time()
+                    elif reason == "llama-busy":
+                        STATS["busy_refusals_total"] += 1
                     if reason in ("llama-busy", "vram-held"):
                         release_lock()
                         return web.json_response(
@@ -329,6 +414,7 @@ async def main():
     await recover()
     app = web.Application(client_max_size=1024 ** 3)
     app.router.add_get("/ws", proxy_ws)
+    app.router.add_get("/metrics", metrics)
     app.router.add_route("*", "/{tail:.*}", proxy_http)
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()

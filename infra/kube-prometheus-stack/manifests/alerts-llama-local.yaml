@@ -26,15 +26,21 @@ spec:
         # Scrape-level truth. The blackbox probe on /v1/models reports liveness of
         # the HTTP surface; this reports whether the metrics endpoint itself is up,
         # which is what every other rule in this group depends on.
+        #
+        # "unless comfy_arb_window_open == 1" is the whole point: when a render window
+        # is open the arbiter has stopped llama.cpp ON PURPOSE, so a down metric is
+        # expected behaviour, not an incident. unless (not "and == 0") keeps the rule
+        # firing as before if the arbiter itself is missing — an absent right-hand
+        # side removes nothing.
         - alert: LlamaLocalDown
-          expr: up{job="llama-local"} == 0
+          expr: up{job="llama-local"} == 0 unless on() (comfy_arb_window_open == 1)
           for: 2m
           labels:
             severity: critical
             component: llm
           annotations:
             summary: "llama-local metrics endpoint is down"
-            description: "llama-server on k3s-worker-z690 (:8000) has not been scraped for 2m. Check `systemctl status llama-local` on the GPU VM; Restart=always should already have retried."
+            description: "llama-server on k3s-worker-z690 (:8000) has not been scraped for 2m and no ComfyUI window is open. Check `systemctl status llama-local` on the GPU VM; Restart=always should already have retried."
 
         # Blindness guard: absent() alone also fires while Prometheus is down, which
         # is exactly when this rule would be wrong.
@@ -113,9 +119,13 @@ spec:
             description: "Context high-water mark crossed 100k. Either 128k is genuinely in use (then budget the prefill time), or something is pasting a large document into the prompt."
 
         # ---- GPU underneath the model (nvidia_gpu_exporter on .243) ----
+        # Suppressed during a render window: an SDXL/Ming/Ming-Qwen pass legitimately
+        # fills the card, and the arbiter then guarantees llama.cpp is not resident,
+        # so "93% full" carries no risk while comfy_arb_window_open is 1.
         - alert: GpuVramNearFull
           expr: |
             nvidia_smi_memory_used_bytes / nvidia_smi_memory_total_bytes > 0.93
+              unless on() (comfy_arb_window_open == 1)
           for: 15m
           labels:
             severity: warning
@@ -147,3 +157,80 @@ spec:
           annotations:
             summary: "p95 chat latency above 60s at the router"
             description: "p95 is {{ $value | printf \"%.0f\" }}s over the last 10m. Check whether the time is prefill (long prompt on the local tier) or queue (requests_deferred) before changing anything."
+
+    # ---- ComfyUI / GPU-window group ------------------------------------------
+    # ComfyUI has no metrics of its own; every series here comes from comfy-arb, the
+    # process that stops llama.cpp, waits for the card, and restores it afterwards.
+    # These rules are about the handover working — not about ComfyUI being busy.
+    - name: comfyui.window
+      interval: 30s
+      rules:
+        - alert: ComfyArbDown
+          expr: up{job="comfyui-arb"} == 0
+          for: 3m
+          labels:
+            severity: critical
+            component: image-gen
+          annotations:
+            summary: "comfy-arb metrics endpoint is down"
+            description: "comfy-arb on k3s-worker-z690 (:8188) has not been scraped for 3m. Image generation is unavailable and no window can be opened or closed; check `systemctl status comfy-arb`."
+
+        # The arbiter is up but cannot talk to ComfyUI itself: renders will fail even
+        # though the HTTP surface looks healthy to Prometheus.
+        - alert: ComfyUiUnreachable
+          expr: comfy_arb_up == 0
+          for: 5m
+          labels:
+            severity: warning
+            component: image-gen
+          annotations:
+            summary: "arbiter cannot reach ComfyUI"
+            description: "comfy_arb_up has been 0 for 5m: /queue or /system_stats on 127.0.0.1:8189 is failing. Usually ComfyUI is restarting or OOM-killed; check `systemctl status comfyui`."
+
+        # WINDOW_MAX in the arbiter is 15m; a window older than that means the
+        # watchdog did not close it and llama.cpp is starved for the whole time.
+        - alert: ComfyWindowStuck
+          expr: comfy_arb_window_open == 1 and comfy_arb_window_seconds > 900
+          for: 5m
+          labels:
+            severity: critical
+            component: image-gen
+          annotations:
+            summary: "GPU window open for {{ $value | printf \"%.0f\" }}s"
+            description: "A render window older than the 15m WINDOW_MAX still holds the card, so llama.cpp has been stopped abnormally long. Check for a ComfyUI queue that never drains; the watchdog should have closed it."
+
+        # The failure the arbiter guards against: ComfyUI keeps the card after the
+        # window closes, llama.cpp then cannot reload, and every local request falls
+        # to the cloud via coder-down-cloud.
+        - alert: ComfyVRAMNotReleased
+          expr: comfy_arb_window_open == 0 and comfy_arb_vram_free_bytes < 500000000
+          for: 10m
+          labels:
+            severity: warning
+            component: image-gen
+          annotations:
+            summary: "VRAM still held with no window open"
+            description: "ComfyUI reports less than 500 MB free while no window is open, so llama.cpp cannot be resident. close_window() restarts ComfyUI when this happens; if the alert persists the restart is not working."
+
+        # A render arriving while the model is mid-generation. Not fatal (the arbiter
+        # answers 409 and Open WebUI retries), but it means the user asked for an
+        # image during a chat turn and waited for the model to finish first.
+        - alert: ComfyBusyRefusedRender
+          expr: increase(comfy_arb_busy_refusals_total[15m]) > 0
+          for: 5m
+          labels:
+            severity: info
+            component: image-gen
+          annotations:
+            summary: "image request refused while llama.cpp was busy"
+            description: "{{ $value | printf \"%.0f\" }} render(s) in the last 15m arrived during a local chat turn. Expected if you asked for an image mid-conversation; a pattern means the IDLE_SECONDS gate is too short to let the model finish."
+
+        - alert: ComfyQueueBacklog
+          expr: comfy_arb_queue_pending > 3
+          for: 10m
+          labels:
+            severity: warning
+            component: image-gen
+          annotations:
+            summary: "{{ $value }} renders queued behind ComfyUI"
+            description: "More than three executions waiting for a card that runs one at a time. Either a batch was submitted or a render is stuck; a stuck one also keeps the window open."

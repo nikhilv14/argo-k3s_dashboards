@@ -1,0 +1,30 @@
+# ComfyUI + GPU-window metrics for k3s-worker-z690.
+#
+# Why not scrape ComfyUI directly: it has no metrics endpoint (/metrics and
+# /prometheus both 404 on 0.47.0) and exposes only /system_stats and /queue. The
+# numbers that actually matter here are arbitration numbers — is the window open,
+# who owns the card, how many renders, how long the window lasted — and those live
+# in comfy-arb, which now serves them on /metrics.
+#
+# The arbiter binds 0.0.0.0:8188 on the GPU VM, so this is a node-IP target like
+# the nvidia exporter, not a Service in the cluster.
+apiVersion: monitoring.coreos.com/v1alpha1
+kind: ScrapeConfig
+metadata:
+  name: comfyui-arb-z690
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/part-of: external-services
+    release: kube-prometheus-stack   # required: Prometheus selects ScrapeConfigs by this label
+spec:
+  jobName: comfyui-arb
+  scrapeInterval: 30s
+  scrapeTimeout: 10s
+  metricsPath: /metrics
+  staticConfigs:
+    - targets:
+        - 192.168.12.243:8188
+      labels:
+        name: "ComfyUI arbiter (Ming-Image)"
+        host: "k3s-worker-z690"
+        group: "compute"
