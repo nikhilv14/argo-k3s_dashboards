@@ -1,0 +1,45 @@
+# Both hostnames point at the same pod: chores.home for LAN use (dash.home tile,
+# no gate), chores.daemonagent.net for the public path. The public hostname is
+# carried here as well as at the edge because dmz-ingress Caddy forwards the
+# public Host header to ingress-nginx (VLAN-250 node addresses, :443) and a
+# vhost that exists only at the edge answers 404 after a successful login.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: donetick
+  namespace: donetick
+  annotations:
+    cert-manager.io/cluster-issuer: internal-ca
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/proxy-body-size: "10m"
+    # SSE realtime sync: long-lived responses must not be buffered.
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: chores.home
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: donetick
+                port:
+                  number: 80
+    - host: chores.daemonagent.net
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: donetick
+                port:
+                  number: 80
+  tls:
+    - hosts:
+        - chores.home
+        - chores.daemonagent.net
+      secretName: donetick-tls

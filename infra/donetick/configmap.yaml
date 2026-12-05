@@ -1,0 +1,111 @@
+# Donetick's whole config surface is /config/selfhosted.yaml (DT_ENV=selfhosted
+# makes it look for exactly that file name). Everything non-secret lives here so
+# it is reviewable in git; the two secrets (JWT signing key, OIDC client secret)
+# are injected as env and override the file: viper runs with prefix DT and a
+# "." -> "_" replacer, so jwt.secret <- DT_JWT_SECRET and
+# oauth2.client_secret <- DT_OAUTH2_CLIENT_SECRET.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: donetick-config
+  namespace: donetick
+data:
+  selfhosted.yaml: |
+    name: "selfhosted"
+    is_done_tick_dot_com: false
+    # No password signup: the only accounts are the ones OIDC provisions. The
+    # password *login* form stays enabled as break-glass; if it is ever needed,
+    # flip this to false, sign up, then flip it back.
+    is_user_creation_disabled: true
+    database:
+      type: "sqlite"
+      migration: true
+    jwt:
+      secret: ""          # DT_JWT_SECRET
+      session_time: 168h
+      max_refresh: 1440h
+    server:
+      port: 2021
+      read_timeout: 10s
+      write_timeout: 10s
+      rate_period: 60s
+      rate_limit: 300
+      # The Android app and the PWA both need these CORS origins; the public host
+      # is what the browser actually loads.
+      cors_allow_origins:
+        - "https://chores.daemonagent.net"
+        - "http://chores.home"
+        - "http://localhost:5173"
+        - "http://localhost:7926"
+        - "https://localhost"
+        - "http://localhost"
+        - "capacitor://localhost"
+      serve_frontend: true
+      serve_swagger: false
+      public_host: "https://chores.daemonagent.net"
+    logging:
+      level: "info"
+      encoding: "json"
+      development: false
+    scheduler_jobs:
+      due_job: 30m
+      overdue_job: 3h
+      pre_due_job: 3h
+    # No SMTP: password reset is only reachable for local accounts, and there are
+    # none. log_raw_url keeps the reset link visible in the pod log if it is ever
+    # needed for break-glass.
+    email:
+      host:
+      port:
+      key:
+      email:
+      user:
+      app_host: "https://chores.daemonagent.net"
+      log_raw_url: true
+    # Ory Hydra v2 as the IdP. Endpoints are read off
+    # https://hydra.daemonagent.net/.well-known/openid-configuration; the issuer
+    # is hydra.daemonagent.net (auth.daemonagent.net serves kratos-ui and answers
+    # /oauth2/* with HTML, so it must not be used here).
+    oauth2:
+      client_id: "donetick"
+      client_secret: ""   # DT_OAUTH2_CLIENT_SECRET
+      auth_url: "https://hydra.daemonagent.net/oauth2/auth"
+      token_url: "https://hydra.daemonagent.net/oauth2/token"
+      user_info_url: "https://hydra.daemonagent.net/userinfo"
+      # Must be byte-identical to the Hydra client's registered redirect_uri; the
+      # SPA builds this value itself as <window.location.origin>/auth/oauth2.
+      redirect_url: "https://chores.daemonagent.net/auth/oauth2"
+      name: "daemonagent SSO"
+      scopes:
+        - "openid"
+        - "email"
+        - "profile"
+      # Confidential client with client_secret_post (house style for
+      # immich/jellyfin/tandoor/comfy): no PKCE, Hydra holds the secret.
+      pkce: false
+    realtime:
+      enabled: true
+      sse_enabled: true
+      heartbeat_interval: 60s
+      connection_timeout: 120s
+      max_connections: 1000
+      max_connections_per_user: 5
+      event_queue_size: 2048
+      cleanup_interval: 2m
+      stale_threshold: 5m
+      enable_compression: true
+      enable_stats: false
+      allowed_origins:
+        - "*"
+    webhook:
+      timeout: 5s
+      queue_size: 100
+      # Instance is reachable from the internet; only the two household admins
+      # can create webhooks, but keep loopback and cloud-metadata targets refused.
+      block_private_networks: false
+      allow_loopback: false
+      require_https: true
+    bridge:
+      enabled: false
+    mcp:
+      enabled: false

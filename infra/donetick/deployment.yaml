@@ -1,0 +1,96 @@
+# Donetick: shared household chores with points + a reward store. One Go binary,
+# frontend embedded, state in SQLite on a ReadWriteOnce iSCSI volume.
+#
+# Auth is Ory Hydra OIDC (client 'donetick'); the app provisions a user on first
+# login and the *first* user becomes admin of their own circle. The household is
+# then assembled inside the app: the admin keeps the circle and the second person
+# joins with the circle invite code (Settings -> Circle).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: donetick
+  namespace: donetick
+spec:
+  replicas: 1
+  # RWO volume: RollingUpdate starts the new pod before the old releases the PVC
+  # and the new pod sticks on FailedAttachVolume ("Volume is already used by
+  # pod(s) ..."). Recreate terminates first so the volume detaches.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: donetick
+  template:
+    metadata:
+      labels:
+        app: donetick
+    spec:
+      containers:
+        - name: donetick
+          # Pinned to the release tag, not :latest. v0.1.91 = latest release as
+          # of 2026-12-05 (v0.1.92-beta.1 exists on Docker Hub and must not be
+          # picked up by accident).
+          image: docker.io/donetick/donetick:v0.1.91
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 2021
+          env:
+            - name: DT_ENV
+              value: selfhosted
+            # SQLite path is read straight from the environment (database.go
+            # does not go through viper), so it must be set here, not in the file.
+            - name: DT_SQLITE_PATH
+              value: /data/donetick.db
+            - name: TZ
+              value: Europe/Dublin
+            # viper prefix DT + "." -> "_" replacer: these override the empty
+            # jwt.secret / oauth2.client_secret in selfhosted.yaml.
+            - name: DT_JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: donetick-secrets
+                  key: JWT_SECRET
+            - name: DT_OAUTH2_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: donetick-secrets
+                  key: OIDC_CLIENT_SECRET
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: config
+              mountPath: /config/selfhosted.yaml
+              subPath: selfhosted.yaml
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 64Mi
+            limits:
+              cpu: 300m
+              memory: 256Mi
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: donetick-data
+        - name: config
+          configMap:
+            name: donetick-config
+            items:
+              - key: selfhosted.yaml
+                path: selfhosted.yaml

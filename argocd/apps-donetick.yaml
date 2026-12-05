@@ -1,0 +1,25 @@
+# Donetick: shared household chores, points and a reward store, signed in with
+# daemonagent SSO (Ory Hydra client 'donetick'). Single replica + SQLite on
+# truenas-iscsi, so this app never scales horizontally.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: donetick
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "10"
+spec:
+  project: family
+  source:
+    repoURL: https://github.com/nikhilv14/argo-k3s_dashboards.git
+    targetRevision: main
+    path: infra/donetick
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: donetick
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true

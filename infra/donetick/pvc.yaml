@@ -1,0 +1,15 @@
+# SQLite lives here. Single replica only: two pods on a ReadWriteOnce iSCSI
+# volume would either fail to attach or corrupt the DB, so the Deployment is
+# strategy Recreate and replicas is always 1.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: donetick-data
+  namespace: donetick
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: truenas-iscsi
+  resources:
+    requests:
+      storage: 2Gi

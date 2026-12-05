@@ -115,3 +115,24 @@ spec:
   namespaceResourceWhitelist:
     - group: "*"
       kind: "*"
+---
+# Household apps the family actually uses day to day. Kept out of `infra` so a
+# family workload cannot be granted infra-wide namespace access by accident.
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: family
+  namespace: argocd
+spec:
+  description: Family-facing household apps (Donetick chores)
+  destinations:
+    - namespace: donetick
+      server: https://kubernetes.default.svc
+  sourceRepos:
+    - https://github.com/nikhilv14/argo-k3s_dashboards.git
+  clusterResourceWhitelist:
+    - group: ""
+      kind: Namespace
+  namespaceResourceWhitelist:
+    - group: "*"
+      kind: "*"
