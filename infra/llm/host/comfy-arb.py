@@ -31,6 +31,9 @@ LLAMA_UNIT = os.environ.get("LLAMA_UNIT", "llama-local.service")
 COMFY_UNIT = os.environ.get("COMFY_UNIT", "comfyui.service")
 IDLE_SECONDS = int(os.environ.get("IDLE_SECONDS", "30"))
 DRAIN_TIMEOUT = int(os.environ.get("DRAIN_TIMEOUT", "600"))
+# Hard ceiling on how long a single /prompt may hold the window guard while waiting
+# for the card. Without it a stuck wait wedges every later render with no log line.
+WINDOW_OPEN_TIMEOUT = int(os.environ.get("WINDOW_OPEN_TIMEOUT", "180"))
 VRAM_FREE_MIB = int(os.environ.get("VRAM_FREE_MIB", "800"))
 QUEUE_QUIET = int(os.environ.get("QUEUE_QUIET_SECONDS", "20"))
 RESTORE_TIMEOUT = int(os.environ.get("RESTORE_TIMEOUT", "180"))
@@ -307,8 +310,22 @@ async def proxy_http(request):
         STATS["prompts_total"] += 1
         async with window_guard:
             if llama_active():
-                if acquire_lock():
-                    reason = await open_window()
+                # lock_handle is not None means this process already holds the flock
+                # (a recovery that failed to release it, before the finally above
+                # existed). Treat it as ours rather than deciding another job owns the
+                # card — that mistake forwarded renders into an occupied GPU.
+                if lock_handle is not None or acquire_lock():
+                    try:
+                        reason = await asyncio.wait_for(open_window(),
+                                                        timeout=WINDOW_OPEN_TIMEOUT)
+                    except asyncio.TimeoutError:
+                        log("window open exceeded %ss — refusing the render"
+                            % WINDOW_OPEN_TIMEOUT)
+                        release_lock()
+                        return web.json_response(
+                            {"error": {"type": "arbiter_busy",
+                                       "message": "timed out waiting for the card",
+                                       "details": "timeout"}}, status=503)
                     log("window %s" % reason)
                     if reason == "opened":
                         STATS["windows_total"] += 1
@@ -403,9 +420,16 @@ async def recover():
     if llama_active():
         return
     if acquire_lock():
-        log("startup recovery: restoring stopped %s" % LLAMA_UNIT)
-        await start_llama()
-        release_lock()
+        # finally: a boot-time failure in start_llama must not leave the flock held.
+        # It did on 2026-12-05: recover() took the lock while llama was still starting,
+        # start_llama() failed to see /health in time, and every later /prompt found the
+        # lock "owned by another job", forwarded into a GPU llama still occupied, and
+        # hung in ComfyUI's model load.
+        try:
+            log("startup recovery: restoring stopped %s" % LLAMA_UNIT)
+            await start_llama()
+        finally:
+            release_lock()
 
 
 async def main():
