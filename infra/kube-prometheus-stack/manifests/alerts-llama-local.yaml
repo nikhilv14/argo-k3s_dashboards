@@ -143,6 +143,23 @@ spec:
             summary: "RTX 5060 Ti VRAM above 93%"
             description: "{{ $value | humanizePercentage }} of 16 GB in use. The 27B at 128k q4_0 KV sits at ~89%; anything else resident on this card pushes the model toward spilling."
 
+        # Blind spot found on 2026-12-05: the exporter's HTTP endpoint stayed up (so
+        # up{job="nvidia-gpu"} was 1) while nvidia-smi itself failed with a
+        # driver/library version mismatch — meaning *zero* nvidia_smi_* series existed
+        # and every VRAM/temperature rule above silently evaluated to nothing. An
+        # absent series is not a healthy series.
+        - alert: GpuMetricsMissing
+          expr: |
+            absent(nvidia_smi_memory_used_bytes)
+              and on() (up{job="nvidia-gpu"} == 1)
+          for: 10m
+          labels:
+            severity: warning
+            component: gpu
+          annotations:
+            summary: "GPU exporter responds but exports no nvidia_smi_* series"
+            description: "The exporter is scrapeable but produced no GPU metrics for 10m, so VRAM, temperature and power are unmonitored. The usual cause is a driver/library version mismatch after an unattended driver upgrade: `Failed to initialize NVML: Driver/library version mismatch`. Compare `cat /proc/driver/nvidia/version` with the installed libnvidia-compute package; a reboot loads the matching module."
+
         - alert: GpuTemperatureHigh
           expr: nvidia_smi_temperature_gpu > 85
           for: 10m
@@ -211,8 +228,15 @@ spec:
         # The failure the arbiter guards against: ComfyUI keeps the card after the
         # window closes, llama.cpp then cannot reload, and every local request falls
         # to the cloud via coder-down-cloud.
+        #
+        # Requires comfy_arb_up == 1: when ComfyUI is unreachable the arbiter reports
+        # vram_free_bytes as 0, which would fire this rule for the wrong reason (it did
+        # on 2026-12-05, during a driver mismatch, alongside ComfyUiUnreachable).
         - alert: ComfyVRAMNotReleased
-          expr: comfy_arb_window_open == 0 and comfy_arb_vram_free_bytes < 500000000
+          expr: |
+            comfy_arb_window_open == 0
+              and comfy_arb_up == 1
+              and comfy_arb_vram_free_bytes < 500000000
           for: 10m
           labels:
             severity: warning
