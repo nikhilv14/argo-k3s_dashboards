@@ -53,7 +53,7 @@ CLOUD_SERVED = os.environ.get("CLOUD_SERVED_MODEL", "deepseek-v4.1-flash-1017")
 # other clients pointed at litellm directly keep the full catalogue.
 EXPOSED_MODELS = [m.strip() for m in os.environ.get("EXPOSED_MODELS", "").split(",") if m.strip()]
 # LiteLLM alias for the local 27B on the 5060 Ti
-LOCAL = os.environ.get("LOCAL_MODEL", "qwen4-35b-a3b-iq2xxs")
+LOCAL = os.environ.get("LOCAL_MODEL", "qwen4-35b-a3b")
 # Display name for the routing receipt: keep the wire id stable (LiteLLM model_name)
 # and name the model *and its quant* here, so swapping a GGUF is one env change.
 LOCAL_LABEL = os.environ.get("LOCAL_LABEL", LOCAL)
@@ -280,7 +280,7 @@ SILENCE_MARKERS = {"[SILENT]", "SILENT", "NO_REPLY", "NO REPLY"}
 
 
 def provider_label(model):
-    """'local · Qwen4-35B-A3B IQ2_XXS' or 'nous · deepseek-v4.1-flash-1017' — what served this request."""
+    """'local · Qwen4-35B-A3B NVFP4' or 'nous · deepseek-v4.1-flash-1017' — what served this request."""
     if model == "cloud":
         return f"nous · {CLOUD_SERVED}"
     return f"local · {LOCAL_LABEL}"
