@@ -1,7 +1,7 @@
 model_list:
-  - model_name: qwen3.8-27b
+  - model_name: qwen4-35b-a3b-iq2xxs
     litellm_params:
-      model: openai/qwen3.8-27b
+      model: openai/qwen4-35b-a3b-iq2xxs
       # via the llama Service, not the node IP:port — one place to change if the
       # llama-server port moves again (it already did once: 8081 -> 8000)
       api_base: http://llama.llm.svc.cluster.local:8080/v1

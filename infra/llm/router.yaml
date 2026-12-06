@@ -45,12 +45,20 @@ spec:
             # Which ids the connection advertises. Every workspace row is resolved to
             # its base_model_id and that id is looked up in this list, so a missing
             # base fails the chat with "Model not found" - advertising only "cloud"
-            # is what made Coder 27B unusable.
-            #   cloud       -> Cloud (Nous)
-            #   qwen3.8-27b -> Coder 27B
-            #   auto        -> Auto (appended by the router only when listed here)
+            # is what made the local model unusable.
+            #   cloud                      -> Cloud (Nous)
+            #   qwen4-35b-a3b-iq2xxs       -> Coder (local, 5060 Ti)
+            #   auto                       -> Auto (appended by the router only when listed here)
             - name: EXPOSED_MODELS
-              value: "cloud,qwen3.8-27b,auto"
+              value: "cloud,qwen4-35b-a3b-iq2xxs,auto"
+            # LiteLLM model_name this router sends for the local tier. It must match
+            # litellm-config.yaml exactly, or LiteLLM answers "model not found".
+            - name: LOCAL_MODEL
+              value: qwen4-35b-a3b-iq2xxs
+            # What the X-Route-Report receipt prints after "local · ". Name the model
+            # AND the quant here; the wire id above stays stable across quant swaps.
+            - name: LOCAL_LABEL
+              value: Qwen4-35B-A3B IQ2_XXS
             # real per-request window of llama-family (-c 12288 --parallel 1);
             # above this the request must go to the coder, not the 4B
             - name: DEEP_MIN_TOKENS
