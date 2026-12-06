@@ -1,15 +1,17 @@
-# Alerts for the local 27B (llama-local.service on k3s-worker-z690) and the GPU
+# Alerts for the local model (basalt, unit llama-local.service on k3s-worker-z690) and the GPU
 # underneath it.
 #
 # Metric names were read off the live endpoints before these rules were written:
-#   llama.cpp :192.168.12.243:8000/metrics  -> llamacpp:* (colon prefix, 15 families)
+#   basalt    :192.168.12.243:8000/metrics  -> basalt_* (46 families, text exposition on
+#              Accept: text/plain; a bare curl gets the JSON view instead)
 #   nvidia_gpu_exporter :9835/metrics       -> nvidia_smi_* (memory/util/temp/power)
 #   llm router :8085/metrics                -> llm_router_* (added with this change)
 #
-# Baselines measured on 2026-12-03 at the current flags (-c 131072 -ub 256 -t 6,
-# q4_0 KV, -ngl 99, --parallel 1): decode 28.6 tok/s, prefill 879 tok/s at 920
-# tokens, VRAM 13.9 of 16.3 GB. Thresholds below are set against those numbers,
-# not against generic defaults.
+# Baselines measured on 2026-12-06 on basalt 0.7.0 / Qwen4-35B-A3B NVFP4
+# (--max-context 262144 --kv int8, 64 slots): decode 114-146 tok/s, TTFT 0.16 s at a
+# 39-token prompt and 2.0 s at 9.7k, prefix-cache hit 0.75-0.86, VRAM 15035 of
+# 16311 MiB resident. Thresholds below are set against those numbers, not against
+# generic defaults or the previous 27B llama.cpp build (28.6 tok/s).
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
@@ -39,8 +41,8 @@ spec:
             severity: critical
             component: llm
           annotations:
-            summary: "llama-local metrics endpoint is down"
-            description: "llama-server on k3s-worker-z690 (:8000) has not been scraped for 2m and no ComfyUI window is open. Check `systemctl status llama-local` on the GPU VM; Restart=always should already have retried."
+            summary: "local model metrics endpoint is down (basalt, unit llama-local.service)"
+            description: "basalt on k3s-worker-z690 (:8000) has not been scraped for 2m and no ComfyUI window is open. Check `systemctl status llama-local` on the GPU VM; Restart=always should already have retried."
 
         # Blindness guard: absent() alone also fires while Prometheus is down, which
         # is exactly when this rule would be wrong.
@@ -68,29 +70,29 @@ spec:
         # so their ratio is immune to idle time and to prefill.
         - alert: LlamaDecodeCollapsed
           expr: |
-            (rate(llamacpp:tokens_predicted_total[10m])
-              / clamp_min(rate(llamacpp:tokens_predicted_seconds_total[10m]), 1e-9)
-            ) < 12
-              and on(instance) (rate(llamacpp:tokens_predicted_seconds_total[5m]) > 0)
+            (rate(basalt_generation_tokens_total[10m])
+              / clamp_min(rate(basalt_decode_seconds_total[10m]), 1e-9)
+            ) < 60
+              and on(instance) (rate(basalt_decode_seconds_total[5m]) > 0)
           for: 5m
           labels:
             severity: warning
             component: llm
           annotations:
-            summary: "local 27B decode below 12 tok/s while decoding"
-            description: "Decode is {{ $value | printf \"%.1f\" }} tok/s of decode time over a 10m counter window (healthy: 16-25, per-request peak 28.6). Usual causes: layers pushed to CPU (VRAM pressure from a co-resident model), thermal throttle, or a larger -c than the card can hold."
+            summary: "local model decode below 60 tok/s while decoding"
+            description: "Decode is {{ $value | printf \"%.1f\" }} tok/s of decode time over a 10m counter window (healthy on Qwen4-35B-A3B: 114-146). Usual causes: expert cache evicting to RAM (VRAM pressure from a co-resident model), thermal throttle, or a larger -c than the card can hold."
 
         # With --parallel 1 any concurrency is a queue; a request waiting is a
         # capacity statement, not a blip.
         - alert: LlamaQueueing
-          expr: max_over_time(llamacpp:requests_deferred[10m]) > 0
+          expr: max_over_time(basalt_requests_waiting[10m]) > 0
           for: 15m
           labels:
             severity: warning
             component: llm
           annotations:
             summary: "requests are queueing behind the single llama slot"
-            description: "requests_deferred stayed above zero for 15m. The server runs --parallel 1, so one long agent turn blocks the next caller; the router's auto-busy rule should be diverting, check that it is."
+            description: "basalt reported waiting requests for 15m across its 64 slots, so the engine is saturated and callers are queuing; check what is driving the concurrency and whether the router should divert."
 
         # Agent loops resend a long stable prefix. --cache-reuse is not supported on
         # this hybrid model (the engine disables it), so prompt caching is the only
@@ -98,34 +100,36 @@ spec:
         - alert: LlamaCacheIneffective
           expr: |
             (
-              sum(rate(llamacpp:prompt_tokens_cached_total[1h]))
+              sum(rate(basalt_prefix_cache_hit_tokens_total[1h]))
               /
               clamp_min(
-                sum(rate(llamacpp:prompt_tokens_total[1h]))
-                + sum(rate(llamacpp:prompt_tokens_cached_total[1h])), 1e-9)
+                sum(rate(basalt_prefix_cache_query_tokens_total[1h])), 1e-9)
             ) < 0.2
             and
-            sum(rate(llamacpp:prompt_tokens_total[1h])) > 0.05
+            sum(rate(basalt_prefix_cache_query_tokens_total[1h])) > 0.05
           for: 30m
           labels:
             severity: info
             component: llm
           annotations:
-            summary: "prompt cache hit ratio under 20% while prompts flow"
+            summary: "prefix cache hit ratio under 20% while prompts flow"
             description: "Fewer than one prompt token in five is reused. Expected while clients vary the system prompt per turn; suspicious if an agent loop sends an identical prefix."
 
-        # Sizing signal, not an error: 100k of the 131072 window. At the measured
-        # 879 tok/s prefill, the top of the window costs ~2 minutes before the first
-        # token.
-        - alert: LlamaContextNearCeiling
-          expr: llamacpp:n_tokens_max > 100000
+        # Sizing signal, not an error. basalt exports no per-request prompt high-water,
+        # so this watches what a full window COSTS instead: TTFT p95 above 5 s means
+        # long prompts (or stalled prefill) are filling the 262144 window.
+        - alert: LlamaTtftHigh
+          expr: |
+            histogram_quantile(0.95,
+              sum by (le) (rate(basalt_time_to_first_token_seconds_bucket[10m]))
+            ) > 15
           for: 10m
           labels:
             severity: info
             component: llm
           annotations:
-            summary: "a request reached {{ $value }} tokens of the 131072 window"
-            description: "Context high-water mark crossed 100k. Either 128k is genuinely in use (then budget the prefill time), or something is pasting a large document into the prompt."
+            summary: "TTFT p95 above 15s at the local engine"
+            description: "p95 time-to-first-token is {{ $value | printf \"%.1f\" }}s. Measured healthy: p95 4.0 s under normal mixed traffic (0.16 s at a 39-token prompt, 2.0 s at 9.7k, prefill 4.5-7k tok/s). 15 s means a ~60-100k prompt or stalled prefill."
 
         # ---- GPU underneath the model (nvidia_gpu_exporter on .243) ----
         # Suppressed during a render window: an SDXL/Ming/Ming-Qwen pass legitimately
@@ -141,7 +145,7 @@ spec:
             component: gpu
           annotations:
             summary: "RTX 5060 Ti VRAM above 93%"
-            description: "{{ $value | humanizePercentage }} of 16 GB in use. The 27B at 128k q4_0 KV sits at ~89%; anything else resident on this card pushes the model toward spilling."
+            description: "{{ $value | humanizePercentage }} of 16 GB in use. Qwen4-35B-A3B NVFP4 with its 9280 MiB expert cache sits at ~92 % (15035/16311 MiB measured); anything else resident on this card pushes the expert cache toward eviction."
 
         # Blind spot found on 2026-12-05: the exporter's HTTP endpoint stayed up (so
         # up{job="nvidia-gpu"} was 1) while nvidia-smi itself failed with a

@@ -1,9 +1,9 @@
-# llama.cpp + GPU + router dashboard for the local 27B.
+# basalt 0.7.0 (Qwen4-35B-A3B NVFP4) + GPU + router dashboard for the local model.
 #
 # Companion to scrape-llama-local.yaml, scrape-nvidia-gpu.yaml, scrape-llm-router.yaml
 # and alerts-llama-local.yaml. Every expression below was written against metric
 # names read off the live endpoints, not from documentation:
-#   llamacpp:predicted_tokens_seconds / prompt_tokens_seconds / *_total counters
+#   basalt_decode_tokens_per_second / prefill_tokens_per_second / *_total counters
 #   nvidia_smi_memory_used_bytes / memory_total_bytes / utilization_gpu_ratio /
 #   temperature_gpu / power_draw_watts
 #   llm_router_request_seconds_bucket / llm_router_decisions_total
@@ -19,8 +19,8 @@ data:
   llama-local.json: |
     {
       "uid": "llama-local",
-      "title": "Local LLM (Qwen3.8-27B on 5060 Ti)",
-      "description": "llama.cpp on k3s-worker-z690: throughput, queueing, prompt-cache efficiency, context pressure, the GPU underneath, and router-level latency. Metric names come from the live endpoints (llamacpp:*, nvidia_smi_*, llm_router_*).",
+      "title": "Local LLM (Qwen4-35B-A3B on 5060 Ti)",
+      "description": "basalt 0.7.0 serving Qwen4-35B-A3B on k3s-worker-z690: throughput, queueing, prefix-cache efficiency, speculative-decoding yield, context window, the GPU underneath, and router-level latency. Metric names come from the live endpoints (basalt_*, nvidia_smi_*, llm_router_*).",
       "tags": [
         "homelab",
         "llm",
@@ -130,7 +130,7 @@ data:
           "targets": [
             {
               "refId": "A",
-              "expr": "llamacpp:predicted_tokens_seconds",
+              "expr": "basalt_decode_tokens_per_second",
               "legendFormat": "decode",
               "datasource": {
                 "type": "prometheus",
@@ -196,7 +196,7 @@ data:
           "targets": [
             {
               "refId": "A",
-              "expr": "increase(llamacpp:tokens_predicted_total[24h])",
+              "expr": "increase(basalt_generation_tokens_total[24h])",
               "legendFormat": "tokens",
               "datasource": {
                 "type": "prometheus",
@@ -245,7 +245,7 @@ data:
           "targets": [
             {
               "refId": "A",
-              "expr": "sum(rate(llamacpp:prompt_tokens_cached_total[$__rate_interval]))\n/\nclamp_min(sum(rate(llamacpp:prompt_tokens_total[$__rate_interval]))\n+ sum(rate(llamacpp:prompt_tokens_cached_total[$__rate_interval])), 1e-9)",
+              "expr": "sum(rate(basalt_prefix_cache_hit_tokens_total[$__rate_interval]))\n/\nclamp_min(sum(rate(basalt_prefix_cache_query_tokens_total[$__rate_interval])), 1e-9)",
               "legendFormat": "hit ratio",
               "datasource": {
                 "type": "prometheus",
@@ -390,7 +390,7 @@ data:
           "targets": [
             {
               "refId": "A",
-              "expr": "rate(llamacpp:tokens_predicted_total[5m])\n/\nclamp_min(rate(llamacpp:tokens_predicted_seconds_total[5m]), 1e-9)",
+              "expr": "rate(basalt_generation_tokens_total[5m])\n/\nclamp_min(rate(basalt_decode_seconds_total[5m]), 1e-9)",
               "legendFormat": "5m average",
               "datasource": {
                 "type": "prometheus",
@@ -399,7 +399,7 @@ data:
             },
             {
               "refId": "B",
-              "expr": "llamacpp:predicted_tokens_seconds",
+              "expr": "basalt_decode_tokens_per_second",
               "legendFormat": "instant",
               "datasource": {
                 "type": "prometheus",
@@ -466,7 +466,7 @@ data:
           "targets": [
             {
               "refId": "A",
-              "expr": "rate(llamacpp:prompt_tokens_total[5m])\n/\nclamp_min(rate(llamacpp:prompt_seconds_total[5m]), 1e-9)",
+              "expr": "rate(basalt_prompt_tokens_total[5m])\n/\nclamp_min(rate(basalt_prompt_seconds_total[5m]), 1e-9)",
               "legendFormat": "5m average",
               "datasource": {
                 "type": "prometheus",
@@ -475,7 +475,7 @@ data:
             },
             {
               "refId": "B",
-              "expr": "llamacpp:prompt_tokens_seconds",
+              "expr": "basalt_prefill_tokens_per_second",
               "legendFormat": "instant",
               "datasource": {
                 "type": "prometheus",
@@ -538,7 +538,7 @@ data:
           "targets": [
             {
               "refId": "A",
-              "expr": "llamacpp:requests_processing",
+              "expr": "basalt_requests_running",
               "legendFormat": "processing",
               "datasource": {
                 "type": "prometheus",
@@ -547,7 +547,7 @@ data:
             },
             {
               "refId": "B",
-              "expr": "llamacpp:requests_deferred",
+              "expr": "basalt_requests_waiting",
               "legendFormat": "deferred",
               "datasource": {
                 "type": "prometheus",
@@ -597,7 +597,7 @@ data:
           "targets": [
             {
               "refId": "A",
-              "expr": "rate(llamacpp:prompt_tokens_total[5m])",
+              "expr": "rate(basalt_prompt_tokens_total[5m])",
               "legendFormat": "prompt",
               "datasource": {
                 "type": "prometheus",
@@ -606,7 +606,7 @@ data:
             },
             {
               "refId": "B",
-              "expr": "rate(llamacpp:tokens_predicted_total[5m])",
+              "expr": "rate(basalt_generation_tokens_total[5m])",
               "legendFormat": "generated",
               "datasource": {
                 "type": "prometheus",
@@ -669,7 +669,7 @@ data:
           "targets": [
             {
               "refId": "A",
-              "expr": "sum(rate(llamacpp:prompt_tokens_cached_total[$__rate_interval]))\n/\nclamp_min(sum(rate(llamacpp:prompt_tokens_total[$__rate_interval]))\n+ sum(rate(llamacpp:prompt_tokens_cached_total[$__rate_interval])), 1e-9)",
+              "expr": "sum(rate(basalt_prefix_cache_hit_tokens_total[$__rate_interval]))\n/\nclamp_min(sum(rate(basalt_prefix_cache_query_tokens_total[$__rate_interval])), 1e-9)",
               "legendFormat": "hit ratio",
               "datasource": {
                 "type": "prometheus",
@@ -719,7 +719,7 @@ data:
           "targets": [
             {
               "refId": "A",
-              "expr": "1000 * rate(llamacpp:prompt_seconds_total[5m]) / clamp_min(rate(llamacpp:prompt_tokens_total[5m]), 1e-9)",
+              "expr": "1000 * rate(basalt_prompt_seconds_total[5m]) / clamp_min(rate(basalt_prompt_tokens_total[5m]), 1e-9)",
               "legendFormat": "ms/token",
               "datasource": {
                 "type": "prometheus",
@@ -754,8 +754,8 @@ data:
         {
           "id": 16,
           "type": "timeseries",
-          "title": "tokens per decode step",
-          "description": "~1.0 means one slot decoding one token at a time; above 1 means batched slots.",
+          "title": "spec draft acceptance",
+          "description": "Share of speculative draft tokens accepted by basalt's MTP head. Low means the draft is guessing; 0 means speculative decoding is off.",
           "gridPos": {
             "x": 16,
             "y": 25,
@@ -769,8 +769,8 @@ data:
           "targets": [
             {
               "refId": "A",
-              "expr": "rate(llamacpp:tokens_predicted_total[5m]) / clamp_min(rate(llamacpp:n_decode_total[5m]), 1e-9)",
-              "legendFormat": "tok/step",
+              "expr": "rate(basalt_draft_tokens_accepted_total[5m]) / clamp_min(rate(basalt_draft_tokens_total[5m]), 1e-9)",
+              "legendFormat": "accepted/offered",
               "datasource": {
                 "type": "prometheus",
                 "uid": "prometheus"
@@ -779,7 +779,7 @@ data:
           ],
           "fieldConfig": {
             "defaults": {
-              "unit": "none",
+              "unit": "percentunit",
               "custom": {
                 "lineWidth": 2,
                 "fillOpacity": 10,
@@ -817,8 +817,8 @@ data:
         {
           "id": 18,
           "type": "timeseries",
-          "title": "context high-water vs window",
-          "description": "Largest sequence seen since start. Tells you whether 128k is used or merely advertised.",
+          "title": "context window vs router cutover",
+          "description": "basalt_max_context_tokens is the window the engine was started with (--max-context). The 131072 line is the router's cloud cutover, so half the local window is still handed to the cloud. basalt 0.7.0 exports no per-request prompt high-water.",
           "gridPos": {
             "x": 0,
             "y": 34,
@@ -832,8 +832,8 @@ data:
           "targets": [
             {
               "refId": "A",
-              "expr": "llamacpp:n_tokens_max",
-              "legendFormat": "observed max",
+              "expr": "basalt_max_context_tokens",
+              "legendFormat": "local window",
               "datasource": {
                 "type": "prometheus",
                 "uid": "prometheus"
@@ -842,7 +842,7 @@ data:
             {
               "refId": "B",
               "expr": "vector(131072)",
-              "legendFormat": "window (131072)",
+              "legendFormat": "router cutover (131072)",
               "datasource": {
                 "type": "prometheus",
                 "uid": "prometheus"
@@ -889,8 +889,8 @@ data:
         {
           "id": 19,
           "type": "timeseries",
-          "title": "busy slots per decode",
-          "description": "Average number of slots sharing a decode call.",
+          "title": "time to first token p50 / p95",
+          "description": "TTFT from basalt's histogram: queueing plus prefill as a client sees it.",
           "gridPos": {
             "x": 12,
             "y": 34,
@@ -904,8 +904,17 @@ data:
           "targets": [
             {
               "refId": "A",
-              "expr": "llamacpp:n_busy_slots_per_decode",
-              "legendFormat": "busy slots",
+              "expr": "histogram_quantile(0.5, sum by (le) (rate(basalt_time_to_first_token_seconds_bucket[10m])))",
+              "legendFormat": "p50",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "prometheus"
+              }
+            },
+            {
+              "refId": "B",
+              "expr": "histogram_quantile(0.95, sum by (le) (rate(basalt_time_to_first_token_seconds_bucket[10m])))",
+              "legendFormat": "p95",
               "datasource": {
                 "type": "prometheus",
                 "uid": "prometheus"
@@ -914,7 +923,7 @@ data:
           ],
           "fieldConfig": {
             "defaults": {
-              "unit": "none",
+              "unit": "s",
               "custom": {
                 "lineWidth": 2,
                 "fillOpacity": 10,

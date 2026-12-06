@@ -1,12 +1,13 @@
-# llama.cpp /metrics scrape for the native llama-server on k3s-worker-z690.
+# basalt /metrics scrape for the native model server on k3s-worker-z690.
 # The server is not a pod: it runs as llama-local.service inside the GPU VM and
 # the cluster reaches it through the manual EndpointSlice in infra/llm. Metrics
 # were unreachable before this job existed (the only probe was blackbox /v1/models
 # in external-services.yaml, which proves liveness and nothing else).
 #
-# Metric names from llama.cpp use a colon prefix, e.g. llamacpp:prompt_tokens_total.
-# That is legal in the exposition format but non-idiomatic; dashboards should hold
-# the name as-is rather than rewriting it to underscores.
+# Metric names from basalt are plain basalt_* (requests_running, prompt_tokens_total,
+# generation_tokens_total, prefix_cache_*, time_to_first_token_seconds, gpu_*).
+# /metrics answers JSON to a bare curl and Prometheus text to an Accept: text/plain
+# request, so scraping works as-is; only the metric names changed from llamacpp:*.
 apiVersion: monitoring.coreos.com/v1alpha1
 kind: ScrapeConfig
 metadata:
@@ -24,6 +25,6 @@ spec:
     - targets:
         - llama.llm.svc.cluster.local:8080
       labels:
-        name: "Local LLM (Qwen3.8-27B, 5060 Ti)"
+        name: "Local LLM (Qwen4-35B-A3B, 5060 Ti)"
         host: "k3s-worker-z690"
         group: "compute"
