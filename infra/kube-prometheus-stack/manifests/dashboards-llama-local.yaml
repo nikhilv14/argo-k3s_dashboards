@@ -297,7 +297,7 @@ data:
           "id": 6,
           "type": "stat",
           "title": "VRAM",
-          "description": "VRAM on the 5060 Ti (16 GB). The 27B at 128k sits near 89%.",
+          "description": "VRAM on the 5060 Ti (16 GB). Qwen4-35B-A3B NVFP4 with its 9280 MiB expert cache sits near 92% (15.0 of 16.3 GB).",
           "gridPos": {
             "x": 19,
             "y": 1,
