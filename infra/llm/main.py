@@ -2,15 +2,16 @@
 
 Rules applied in order, first match wins (section 5 of the hardware contract):
   1. < ~2K tokens, no attachment, <= 3 turns        -> coder (only local tier)
-  2. an image (any size)                            -> cloud (vision model)
+  2. an image (any size), local tier has no vision   -> cloud (vision model)
      a document/page upload, or >= 4 turns          -> coder (5060 Ti, 27B)
   3. >= 12K tokens, or planning keywords            -> coder, deep settings
-  4. >= 32K tokens, or explicit user request        -> cloud (OpenRouter)
+  4. >= 128K tokens, or explicit user request       -> cloud (OpenRouter)
   5. none of the above                              -> cheap judge, 60-token rubric
 
-Images go to the cloud model (text+image->text): the local tier has no multimodal
-projector, and adding one at 128k would cost prefill time and VRAM headroom. A
-text-extracted document upload still stays local.
+Images go to the cloud model (text+image->text) only while the local tier has no
+vision (LOCAL_VISION=false). With Basalt serving Qwen4 --vision dynamic they stay
+local: the encoder borrows expert-cache slots per image and holds no VRAM between
+images. A text-extracted document upload still stays local either way.
 
 Opt-in routing receipt: a client that sends ``X-Route-Report: footer`` has the line
 ``provider: local · <model>`` (or ``provider: nous · <model>``) appended to its final answer by the
@@ -61,6 +62,9 @@ CLOUD_ENABLED = os.environ.get("CLOUD_ENABLED", "false").lower() == "true"
 
 DEEP_TOKENS = int(os.environ.get("DEEP_MIN_TOKENS", "12000"))
 CLOUD_TOKENS = int(os.environ.get("CLOUD_MIN_TOKENS", "32000"))
+# The local engine can take pictures (Basalt serves Qwen4 with --vision). While it
+# cannot, any image is rerouted to the cloud vision model regardless of the picker.
+LOCAL_VISION = os.environ.get("LOCAL_VISION", "false").strip().lower() in ("1", "true", "yes", "on")
 
 PLANNING = re.compile(
     r"\b(plan|architect|architecture|migrate|migration|refactor|redesign|roadmap)\b"
@@ -226,14 +230,16 @@ def decide(messages, tools=None, requested=None, coder=None):
     (Open WebUI's model picker), honour it instead of re-deciding. The
     deterministic rules only apply to requests that do not name a model.
 
-    One exception to "explicit wins": an image cannot be served by the local tier
-    at all (no projector), so a picture is routed to the cloud vision model even
-    when the client pinned the local model. The rule name records the override.
+    One exception to "explicit wins": an image cannot be served by a text-only
+    local engine, so a picture is routed to the cloud vision model even when the
+    client pinned the local model. The rule name records the override. Set
+    LOCAL_VISION=true once the local tier serves an image-capable pack (Basalt
+    with --vision) and images stay local like any other request.
     """
     kind = attachment_kind(messages)
-    if kind == "image" and requested not in ("cloud", "cloud-nous"):
-        # The local tier has no multimodal projector, so an image cannot be served
-        # there at all; it goes to the cloud model (text+image->text) instead.
+    if kind == "image" and not LOCAL_VISION and requested not in ("cloud", "cloud-nous"):
+        # A text-only local engine cannot take a picture; it goes to the cloud
+        # model (text+image->text) instead.
         why = ("images go to the vision model")
         if requested in ("coder", "coder-27b", LOCAL):
             why = "explicit local choice cannot be served without a projector"

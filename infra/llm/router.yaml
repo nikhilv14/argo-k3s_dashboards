@@ -72,6 +72,10 @@ spec:
               value: "131072"
             - name: AUTO_MAX_TOKENS
               value: "131072"
+            # Basalt serves Qwen4 with --vision dynamic, so the local tier takes
+            # images; set false to force every picture back to the cloud model.
+            - name: LOCAL_VISION
+              value: "true"
           volumeMounts:
             - name: code
               mountPath: /app
