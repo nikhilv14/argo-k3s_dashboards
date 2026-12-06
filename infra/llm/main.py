@@ -751,6 +751,14 @@ async def chat(request: Request):
                          "_router": {"model": model, "rule": rule, "reason": reason}},
             )
 
+    if r is None:
+        # Only reachable if the failover retry vanished without raising; never send an
+        # empty 200 to the client.
+        return JSONResponse(
+            status_code=502,
+            content={"error": "no upstream response", "_router": {"model": model, "rule": rule, "reason": reason}},
+        )
+
     try:
         payload = r.json()
     except ValueError:
