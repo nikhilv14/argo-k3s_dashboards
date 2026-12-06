@@ -47,7 +47,7 @@ spec:
             # base fails the chat with "Model not found" - advertising only "cloud"
             # is what made the local model unusable.
             #   cloud                      -> Cloud (Nous)
-            #   qwen4-35b-a3b-iq2xxs       -> Coder (local, 5060 Ti)
+            #   qwen4-35b-a3b              -> Coder (local, 5060 Ti)
             #   auto                       -> Auto (appended by the router only when listed here)
             - name: EXPOSED_MODELS
               value: "cloud,qwen4-35b-a3b,auto"
