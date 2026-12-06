@@ -662,7 +662,7 @@ async def chat(request: Request):
     # pinning "none" actually stops thinking instead of silently burning the budget.
     if model != "cloud":
         _effort = str(body.get("reasoning_effort") or "").lower()
-        if _effort in ("none", "minimal"):
+        if _effort in ("none", "minimal", "off"):
             _kw = body.setdefault("chat_template_kwargs", {})
             _kw.setdefault("enable_thinking", False)
             body.pop("reasoning_effort", None)
