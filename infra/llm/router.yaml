@@ -59,12 +59,19 @@ spec:
             # AND the quant here; the wire id above stays stable across quant swaps.
             - name: LOCAL_LABEL
               value: Qwen4-35B-A3B NVFP4
-            # real per-request window of llama-family (-c 12288 --parallel 1);
-            # above this the request must go to the coder, not the 4B
+            # real per-request window of the local engine (Basalt, 262144 cells);
+            # below this the request goes to the local tier with deep settings
             - name: DEEP_MIN_TOKENS
               value: "12000"
+            # Real window of the local engine: Basalt serves Qwen4 with
+            # --max-context 262144, so 128K is a safe ceiling before the cloud
+            # tier takes over. Keep CLOUD and AUTO at the same value: otherwise
+            # auto-mode requests between the two thresholds bounce to the cloud
+            # while the local model could have answered them.
             - name: CLOUD_MIN_TOKENS
-              value: "32000"
+              value: "131072"
+            - name: AUTO_MAX_TOKENS
+              value: "131072"
           volumeMounts:
             - name: code
               mountPath: /app
