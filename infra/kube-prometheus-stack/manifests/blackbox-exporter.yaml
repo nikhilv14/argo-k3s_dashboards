@@ -17,6 +17,20 @@ data:
           method: GET
           valid_status_codes: []
           preferred_ip_protocol: ip4
+      # Edge/SSO hosts answer 302/303 into the Ory login flow before any content
+      # is served. Following that chain made every scrape mint a fresh Kratos
+      # login flow (a SQLite write); under write-lock contention the chain blew
+      # past the 5s module timeout and paged dash/victron/photos as "down" while
+      # they were serving normally. Probe the gate's first response instead;
+      # the `edge-login` Probe below separately proves the form still renders.
+      http_2xx_noredirect:
+        prober: http
+        timeout: 5s
+        http:
+          method: GET
+          follow_redirects: false
+          valid_status_codes: [200, 301, 302, 303, 307, 308]
+          preferred_ip_protocol: ip4
       http_2xx_insecure:
         prober: http
         timeout: 10s
@@ -197,11 +211,12 @@ metadata:
   namespace: monitoring
 spec:
   jobName: edge-https
-  module: http_2xx
+  module: http_2xx_noredirect
   interval: 120s
   # 5 URLs are probed sequentially inside one scrape; a short per-probe timeout
   # plus a generous scrape timeout keeps slow hosts from dropping out of the
-  # series set entirely.
+  # series set entirely. The gate answers 302 without a session, so this module
+  # stops at the first response (see http_2xx_noredirect above).
   scrapeTimeout: 90s
   prober:
     url: blackbox-exporter.monitoring.svc:9115
@@ -215,6 +230,29 @@ spec:
         - https://photos.daemonagent.net/
       labels:
         name: "Public edge (Cloudflare)"
+        host: "edge"
+        group: "public"
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: edge-login
+  namespace: monitoring
+spec:
+  jobName: edge-login
+  module: http_2xx
+  # One redirect-following probe, every 5 minutes: proves the Kratos login form
+  # still renders (200) without paying for a login flow on every edge scrape.
+  interval: 300s
+  scrapeTimeout: 60s
+  prober:
+    url: blackbox-exporter.monitoring.svc:9115
+  targets:
+    staticConfig:
+      static:
+        - https://auth.daemonagent.net/
+      labels:
+        name: "Login UI (Kratos)"
         host: "edge"
         group: "public"
 ---
