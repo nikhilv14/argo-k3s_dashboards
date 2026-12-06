@@ -65,6 +65,10 @@ CLOUD_TOKENS = int(os.environ.get("CLOUD_MIN_TOKENS", "32000"))
 # The local engine can take pictures (Basalt serves Qwen4 with --vision). While it
 # cannot, any image is rerouted to the cloud vision model regardless of the picker.
 LOCAL_VISION = os.environ.get("LOCAL_VISION", "false").strip().lower() in ("1", "true", "yes", "on")
+# One retry on the cloud tier when the local engine fails *after* the routing decision
+# (OOM, crash mid-request, 5xx). Off by default: it spends cloud tokens on failures,
+# so the receipt has to show it firing rather than hide it.
+LOCAL_FAILOVER = os.environ.get("LOCAL_FAILOVER", "false").strip().lower() in ("1", "true", "yes", "on")
 
 PLANNING = re.compile(
     r"\b(plan|architect|architecture|migrate|migration|refactor|redesign|roadmap)\b"
@@ -273,9 +277,15 @@ def decide(messages, tools=None, requested=None, coder=None):
     if tokens >= CLOUD_TOKENS or explicit_cloud(messages):
         return ("cloud", "rule4-cloud", f"{tokens} tok or explicit request")
     if tokens >= DEEP_TOKENS or PLANNING.search(text):
+        if coder == "down":
+            # Engine stopped (render window) or crashed: answering from the cloud is
+            # better than a 502, and the rule name says why it moved.
+            return ("cloud", "rule3-down-cloud", f"{tokens} tok but local engine unreachable")
         return (LOCAL, "rule3-deep", f"{tokens} tok or planning intent")
     # No second local tier any more: the P1000 4B was retired (the 27B on the 5060 Ti
     # is both faster and stronger), so everything local lands on the coder.
+    if coder == "down":
+        return ("cloud", "rule1-down-cloud", f"{tokens} tok but local engine unreachable")
     return (LOCAL, "rule1-default", f"{tokens} tok / {turns} turns")
 
 
@@ -623,7 +633,10 @@ async def chat(request: Request):
     # image to the vision model; this comment exists so the next reader does not
     # "fix" that by pointing images back at the coder.
     requested = body.get("model")
-    coder = await coder_state() if requested in ("auto", "Auto", "coder", "coder-27b", LOCAL) else None
+    # Probe the local engine for every request that could land on it, not just the
+    # pinned/Auto ones: the default rules have to know it is down to reroute instead
+    # of returning a 502. An explicit cloud request skips the probe entirely.
+    coder = None if requested in ("cloud", "cloud-nous") else await coder_state()
     model, rule, reason = decide(messages, body.get("tools"), requested, coder)
     # one line per decision: tells us which model the client asked for and what we did.
     # Tool NAMES are logged, not just a count: with native tool calling the whole
@@ -690,17 +703,53 @@ async def chat(request: Request):
     if upstream_key:
         headers["Authorization"] = f"Bearer {upstream_key}"
     if body.get("stream"):
-        return await stream_upstream(body, headers, model, rule, reason, footer)
+        resp = await stream_upstream(body, headers, model, rule, reason, footer)
+        # Before the first byte the client has seen nothing, so a local failure here is
+        # safe to retry on the cloud tier. Once bytes flow, the stream is committed.
+        if (LOCAL_FAILOVER and model != "cloud" and isinstance(resp, JSONResponse)
+                and resp.status_code >= 500):
+            print(f"FAILOVER local->cloud (stream HTTP {resp.status_code})", flush=True)
+            model, rule = "cloud", "failover-cloud"
+            reason = "local stream failed before the first byte"
+            body["model"] = CLOUD_MODEL
+            body.pop("chat_template_kwargs", None)
+            resp = await stream_upstream(body, headers, model, rule, reason, footer)
+        return resp
 
+    fallback = None
     try:
         async with httpx.AsyncClient(timeout=600) as c:
             r = await c.post(f"{LITELLM}/chat/completions", headers=headers, json=body)
     except httpx.HTTPError as exc:
-        return JSONResponse(
-            status_code=502,
-            content={"error": f"upstream transport error: {type(exc).__name__}: {exc}",
-                     "_router": {"model": model, "rule": rule, "reason": reason}},
-        )
+        if not (LOCAL_FAILOVER and model != "cloud"):
+            return JSONResponse(
+                status_code=502,
+                content={"error": f"upstream transport error: {type(exc).__name__}: {exc}",
+                         "_router": {"model": model, "rule": rule, "reason": reason}},
+            )
+        fallback = f"local transport error: {type(exc).__name__}"
+        r = None
+
+    # 5xx is the engine failing (OOM, crash); 4xx is the request's fault and would fail
+    # on the cloud tier too, so only 5xx earns a retry.
+    if r is not None and r.status_code >= 500 and LOCAL_FAILOVER and model != "cloud":
+        fallback = f"local HTTP {r.status_code}"
+
+    if fallback:
+        print(f"FAILOVER local->cloud ({fallback})", flush=True)
+        model, rule, reason = "cloud", "failover-cloud", fallback
+        body["model"] = CLOUD_MODEL
+        body.pop("chat_template_kwargs", None)
+        try:
+            async with httpx.AsyncClient(timeout=600) as c:
+                r = await c.post(f"{LITELLM}/chat/completions", headers=headers, json=body)
+        except httpx.HTTPError as exc:
+            return JSONResponse(
+                status_code=502,
+                content={"error": f"local failed ({fallback}) and the cloud retry failed too: "
+                                  f"{type(exc).__name__}: {exc}",
+                         "_router": {"model": model, "rule": rule, "reason": reason}},
+            )
 
     try:
         payload = r.json()

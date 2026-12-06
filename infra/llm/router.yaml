@@ -76,6 +76,10 @@ spec:
             # images; set false to force every picture back to the cloud model.
             - name: LOCAL_VISION
               value: "true"
+            # Retry on the cloud tier when the local engine fails after the decision
+            # (OOM, crash, 5xx). The receipt then reads rule=failover-cloud.
+            - name: LOCAL_FAILOVER
+              value: "true"
           volumeMounts:
             - name: code
               mountPath: /app
