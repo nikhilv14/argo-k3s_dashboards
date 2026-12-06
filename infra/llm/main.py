@@ -195,14 +195,26 @@ async def judge(messages, turns):
 
 
 async def coder_state():
-    """'idle' | 'busy' | 'down' — is the local 27B free right now?"""
+    """'idle' | 'busy' | 'down' — is the local tier free right now?
+
+    llama.cpp answers /slots; Basalt exposes no slot table, only /v1/status with a
+    running count. Both are probed so swapping the engine under the Service does not
+    turn every local request into a silent 'coder down' reroute to the cloud.
+    """
     try:
         async with httpx.AsyncClient(timeout=2.5) as c:
             r = await c.get(f"{CODER_URL}/slots")
-        slots = r.json()
-        if any(s.get("is_processing") for s in slots if isinstance(s, dict)):
-            return "busy"
-        return "idle"
+            if r.status_code == 200:
+                slots = r.json()
+                if any(s.get("is_processing") for s in slots if isinstance(s, dict)):
+                    return "busy"
+                return "idle"
+            s = await c.get(f"{CODER_URL}/v1/status")
+            if s.status_code == 200:
+                running = ((s.json().get("concurrency") or {}).get("running") or 0)
+                return "busy" if running > 0 else "idle"
+            h = await c.get(f"{CODER_URL}/health")
+            return "idle" if h.status_code == 200 else "down"
     except Exception:
         return "down"
 
