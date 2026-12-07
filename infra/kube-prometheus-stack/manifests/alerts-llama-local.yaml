@@ -59,8 +59,10 @@ spec:
             description: "The target is gone from discovery while the rest of the cluster is still scraped — check the ScrapeConfig and the manual EndpointSlice for Service llama in namespace llm."
 
         # The failure mode that liveness probes cannot see: prefill stays fast while
-        # decode collapses when layers spill to CPU. 12 tok/s is ~2x below the 25 tok/s
-        # a 10m counter window reports while healthy.
+        # decode collapses when layers spill to CPU. 40 tok/s is measured against
+        # what this box actually serves: over 6h at 64k ctx / int8 KV the ratio sits
+        # at 59-75 tok/s while decoding (median 62.6), and 40 is below anything
+        # healthy - the old 60 fired during 21% of serving minutes, which was noise.
         #
         # Do NOT alert on llamacpp:predicted_tokens_seconds. It is a per-request gauge
         # that reads 0 from the moment a request takes the slot until it FINISHES, so
@@ -72,15 +74,15 @@ spec:
           expr: |
             (rate(basalt_generation_tokens_total[10m])
               / clamp_min(rate(basalt_decode_seconds_total[10m]), 1e-9)
-            ) < 60
+            ) < 40
               and on(instance) (rate(basalt_decode_seconds_total[5m]) > 0)
           for: 5m
           labels:
             severity: warning
             component: llm
           annotations:
-            summary: "local model decode below 60 tok/s while decoding"
-            description: "Decode is {{ $value | printf \"%.1f\" }} tok/s of decode time over a 10m counter window (healthy on Qwen4-35B-A3B: 114-146). Usual causes: expert cache evicting to RAM (VRAM pressure from a co-resident model), thermal throttle, or a larger -c than the card can hold."
+            summary: "local model decode below 40 tok/s while decoding"
+            description: "Decode is {{ $value | printf \"%.1f\" }} tok/s of decode time over a 10m counter window (healthy on Qwen4-35B-A3B: 59-75). Usual causes: expert cache evicting to RAM (VRAM pressure from a co-resident model), thermal throttle, or a larger -c than the card can hold."
 
         # With --parallel 1 any concurrency is a queue; a request waiting is a
         # capacity statement, not a blip.
