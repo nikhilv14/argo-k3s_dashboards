@@ -60,9 +60,9 @@ spec:
 
         # The failure mode that liveness probes cannot see: prefill stays fast while
         # decode collapses when layers spill to CPU. 40 tok/s is measured against
-        # what this box actually serves: over 6h at 64k ctx / int8 KV the ratio sits
-        # at 59-75 tok/s while decoding (median 62.6), and 40 is below anything
-        # healthy - the old 60 fired during 21% of serving minutes, which was noise.
+        # what this box actually serves: over the last 6h with int8 KV the ratio sat
+        # at 59-75 tok/s while decoding (median 62.6, max 74.7), and 40 is below
+        # anything healthy - the old 60 fired during 21% of serving minutes, noise.
         #
         # Do NOT alert on llamacpp:predicted_tokens_seconds. It is a per-request gauge
         # that reads 0 from the moment a request takes the slot until it FINISHES, so
