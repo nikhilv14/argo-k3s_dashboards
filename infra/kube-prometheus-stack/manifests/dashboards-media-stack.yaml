@@ -181,7 +181,7 @@ data:
           "targets": [
             {
               "refId": "A",
-              "expr": "(min(probe_ssl_earliest_cert_expiry_seconds{instance=~\"https://(music|media)[.]daemonagent[.]net.*\"}) - time()) / 86400"
+              "expr": "(min(probe_ssl_earliest_cert_expiry{instance=~\"https://(music|media)[.]daemonagent[.]net.*\"}) - time()) / 86400"
             }
           ],
           "options": {

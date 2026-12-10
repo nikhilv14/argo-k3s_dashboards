@@ -229,7 +229,9 @@ spec:
           annotations:
             summary: "{{ $labels.job }} slow: {{ $value }}s to {{ $labels.instance }}"
         - alert: ProbeSSLCertExpiringSoon
-          expr: probe_ssl_earliest_cert_expiry_seconds - time() < 21 * 86400
+          # blackbox exports probe_ssl_earliest_cert_expiry (no _seconds suffix);
+          # the old name matched nothing, so this rule could never fire.
+          expr: probe_ssl_earliest_cert_expiry - time() < 21 * 86400
           for: 1h
           labels:
             severity: warning

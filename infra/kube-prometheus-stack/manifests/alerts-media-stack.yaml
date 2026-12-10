@@ -3,8 +3,9 @@
 #   ProbeTargetDown      probe_success == 0                 -> an app is down
 #   ExternalProbesAbsent absent(probe_success{group!=""})   -> nothing is being probed
 #   probe_ssl_... expiry                                    -> cert life for public hosts
-# These rules add what those cannot see: flapping, latency, and an exporter that
-# answers 200 while being blind to the server it monitors.
+# These rules add what those cannot see: flapping, and an exporter that answers 200
+# while being blind to the server it monitors. Latency is already owned by
+# ProbeHighLatency (probe_duration_seconds > 2, 15m) in alerts-homelab.yaml.
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
@@ -33,21 +34,6 @@ spec:
               {{ $value }} times in the last hour. Check the container restart count and
               the app log on media-stack:
               `docker ps --filter name={{ $labels.job }}` and `docker logs --tail 50 <ctr>`.
-
-        - alert: MediaStackProbeSlow
-          # App answers, but slowly. A local probe is normally tens of milliseconds; >3s
-          # means the box is under IO pressure or the PSQL/sqlite store is locked.
-          expr: |
-            probe_duration_seconds{group="media"} > 3
-          for: 10m
-          labels:
-            severity: info
-            component: media-stack
-          annotations:
-            summary: "{{ $labels.name }} answers in {{ $value | humanizeDuration }}"
-            description: >-
-              Slow but up. Usual causes on CT104: NFS shares (/media from TrueNAS) or a
-              sqlite lock. Check `df -h /media` and the container log for the app.
 
         - alert: JellyfinExporterBlind
           # jellyfin_up == 0 means the exporter is reachable (so `up` stays 1) but cannot
