@@ -1,0 +1,220 @@
+# Media stack (CT104 media-stack, 192.168.12.142) - inventory + blackbox probes.
+# These apps live outside k8s, so reachability is a blackbox probe per app.
+# One Probe per target on purpose: blackbox probes its targets sequentially, so a
+# single Probe with 8 targets lets one slow app starve the rest out of the series set.
+# Generic alerting already covers these (alerts-homelab.yaml):
+#   ProbeTargetDown     probe_success == 0            (per instance)
+#   ExternalProbesAbsent absent(probe_success{group!=""})
+# so do NOT add a second "app down" rule here - media-specific rules live in
+# alerts-media-stack.yaml.
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: media-stack-inventory
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/part-of: media-stack
+data:
+  inventory.json: |
+    {
+      "generated_from": "repo + live endpoint checks, 2026-12-10",
+      "host": "media-stack (LXC 104 on pve-hp-g9), LAN 192.168.12.142 / DMZ 10.250.250.150",
+      "apps": [
+        {"id": "aurral", "name": "Aurral (music)", "endpoint": "http://192.168.12.142:3001/api/health/live", "public": "https://music.daemonagent.net", "note": "music discovery + downloads; /api/health/live is credential-free, page loads are SSO-gated"},
+        {"id": "prowlarr", "name": "Prowlarr", "endpoint": "http://192.168.12.142:9696/ping", "public": "https://setnz.daemonagent.net", "note": "indexer manager for the arrs; Aurral uses it for usenet grabs"},
+        {"id": "radarr", "name": "Radarr", "endpoint": "http://192.168.12.142:7878/ping", "public": "https://gets.daemonagent.net"},
+        {"id": "sonarr", "name": "Sonarr", "endpoint": "http://192.168.12.142:8989/ping", "public": "https://getm.daemonagent.net"},
+        {"id": "seerr", "name": "Seerr (requests)", "endpoint": "http://192.168.12.142:5055/api/v1/status", "public": "https://seerr.daemonagent.net"},
+        {"id": "sabnzbd", "name": "SABnzbd (usenet)", "endpoint": "http://192.168.12.142:8080/", "public": "https://usen.daemonagent.net", "note": "category music-dl feeds Aurral"},
+        {"id": "qbittorrent", "name": "qBittorrent", "endpoint": "http://192.168.12.142:8085/", "public": "https://qbt.daemonagent.net"},
+        {"id": "maintainerr", "name": "Maintainerr", "endpoint": "http://192.168.12.142:6246/", "public": null},
+        {"id": "jellyfin", "name": "Jellyfin", "endpoint": "http://192.168.12.142:8096/health", "public": "https://media.daemonagent.net", "note": "probed by apps-critical jellyfin-http; metrics from jellyfin-exporter :9594"}
+      ]
+    }
+---
+# Aurral (music discovery + Subsonic server) - public host is SSO-gated but /api is exempt,
+# so the health route answers without a session and without minting Kratos login flows.
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: media-aurral
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/part-of: media-stack
+spec:
+  jobName: media-aurral
+  interval: 60s
+  scrapeTimeout: 30s
+  module: http_2xx
+  prober:
+    url: blackbox-exporter.monitoring.svc:9115
+  targets:
+    staticConfig:
+      static:
+        - http://192.168.12.142:3001/api/health/live
+      labels:
+        name: "Aurral (music)"
+        host: "media-stack"
+        group: "media"
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: media-prowlarr
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/part-of: media-stack
+spec:
+  jobName: media-prowlarr
+  interval: 60s
+  scrapeTimeout: 30s
+  module: http_2xx
+  prober:
+    url: blackbox-exporter.monitoring.svc:9115
+  targets:
+    staticConfig:
+      static:
+        - http://192.168.12.142:9696/ping
+      labels:
+        name: "Prowlarr"
+        host: "media-stack"
+        group: "media"
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: media-radarr
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/part-of: media-stack
+spec:
+  jobName: media-radarr
+  interval: 60s
+  scrapeTimeout: 30s
+  module: http_2xx
+  prober:
+    url: blackbox-exporter.monitoring.svc:9115
+  targets:
+    staticConfig:
+      static:
+        - http://192.168.12.142:7878/ping
+      labels:
+        name: "Radarr"
+        host: "media-stack"
+        group: "media"
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: media-sonarr
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/part-of: media-stack
+spec:
+  jobName: media-sonarr
+  interval: 60s
+  scrapeTimeout: 30s
+  module: http_2xx
+  prober:
+    url: blackbox-exporter.monitoring.svc:9115
+  targets:
+    staticConfig:
+      static:
+        - http://192.168.12.142:8989/ping
+      labels:
+        name: "Sonarr"
+        host: "media-stack"
+        group: "media"
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: media-seerr
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/part-of: media-stack
+spec:
+  jobName: media-seerr
+  interval: 60s
+  scrapeTimeout: 30s
+  module: http_2xx
+  prober:
+    url: blackbox-exporter.monitoring.svc:9115
+  targets:
+    staticConfig:
+      static:
+        - http://192.168.12.142:5055/api/v1/status
+      labels:
+        name: "Seerr (requests)"
+        host: "media-stack"
+        group: "media"
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: media-sabnzbd
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/part-of: media-stack
+spec:
+  jobName: media-sabnzbd
+  interval: 60s
+  scrapeTimeout: 30s
+  module: http_2xx
+  prober:
+    url: blackbox-exporter.monitoring.svc:9115
+  targets:
+    staticConfig:
+      static:
+        - http://192.168.12.142:8080/
+      labels:
+        name: "SABnzbd (usenet)"
+        host: "media-stack"
+        group: "media"
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: media-qbittorrent
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/part-of: media-stack
+spec:
+  jobName: media-qbittorrent
+  interval: 60s
+  scrapeTimeout: 30s
+  module: http_2xx
+  prober:
+    url: blackbox-exporter.monitoring.svc:9115
+  targets:
+    staticConfig:
+      static:
+        - http://192.168.12.142:8085/
+      labels:
+        name: "qBittorrent"
+        host: "media-stack"
+        group: "media"
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: media-maintainerr
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/part-of: media-stack
+spec:
+  jobName: media-maintainerr
+  interval: 60s
+  scrapeTimeout: 30s
+  module: http_2xx
+  prober:
+    url: blackbox-exporter.monitoring.svc:9115
+  targets:
+    staticConfig:
+      static:
+        - http://192.168.12.142:6246/
+      labels:
+        name: "Maintainerr"
+        host: "media-stack"
+        group: "media"

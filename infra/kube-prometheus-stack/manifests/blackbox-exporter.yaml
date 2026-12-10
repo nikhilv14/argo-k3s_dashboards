@@ -228,6 +228,8 @@ spec:
         - https://grafana.daemonagent.net/
         - https://victron.daemonagent.net/
         - https://photos.daemonagent.net/
+        - https://music.daemonagent.net/
+        - https://media.daemonagent.net/
       labels:
         name: "Public edge (Cloudflare)"
         host: "edge"

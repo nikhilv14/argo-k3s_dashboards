@@ -1,0 +1,67 @@
+# Media-stack alerting (CT104 media-stack: Aurral + arrs + SAB/qBittorrent + Jellyfin).
+# Deliberately NOT duplicating the generic probe coverage in alerts-homelab.yaml:
+#   ProbeTargetDown      probe_success == 0                 -> an app is down
+#   ExternalProbesAbsent absent(probe_success{group!=""})   -> nothing is being probed
+#   probe_ssl_... expiry                                    -> cert life for public hosts
+# These rules add what those cannot see: flapping, latency, and an exporter that
+# answers 200 while being blind to the server it monitors.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: media-stack-alerts
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/part-of: media-stack
+spec:
+  groups:
+    - name: media.stack
+      rules:
+        - alert: MediaAppFlapping
+          # ProbeTargetDown only sees the state at the instant it evaluates; an app that
+          # bounces every few minutes can stay below its `for:` and never page while the
+          # users see intermittent failures.
+          expr: |
+            changes(probe_success{group="media"}[1h]) > 6
+          for: 10m
+          labels:
+            severity: warning
+            component: media-stack
+          annotations:
+            summary: "{{ $labels.name }} is flapping ({{ $value }} state changes in 1h)"
+            description: >-
+              probe_success for {{ $labels.name }} ({{ $labels.instance }}) toggled
+              {{ $value }} times in the last hour. Check the container restart count and
+              the app log on media-stack:
+              `docker ps --filter name={{ $labels.job }}` and `docker logs --tail 50 <ctr>`.
+
+        - alert: MediaStackProbeSlow
+          # App answers, but slowly. A local probe is normally tens of milliseconds; >3s
+          # means the box is under IO pressure or the PSQL/sqlite store is locked.
+          expr: |
+            probe_duration_seconds{group="media"} > 3
+          for: 10m
+          labels:
+            severity: info
+            component: media-stack
+          annotations:
+            summary: "{{ $labels.name }} answers in {{ $value | humanizeDuration }}"
+            description: >-
+              Slow but up. Usual causes on CT104: NFS shares (/media from TrueNAS) or a
+              sqlite lock. Check `df -h /media` and the container log for the app.
+
+        - alert: JellyfinExporterBlind
+          # jellyfin_up == 0 means the exporter is reachable (so `up` stays 1) but cannot
+          # query the Jellyfin server - an API key that expired, or Jellyfin wedged while
+          # still answering /health. The scrape-failure case belongs to the generic `up == 0` rule.
+          expr: |
+            jellyfin_up == 0
+          for: 10m
+          labels:
+            severity: warning
+            component: media-stack
+          annotations:
+            summary: "jellyfin-exporter cannot reach Jellyfin"
+            description: >-
+              The exporter on media-stack:9594 is scraping but reports jellyfin_up=0, so
+              every Jellyfin panel is stale. Check the API key in its config and
+              `curl -s -o /dev/null -w '%{http_code}' http://192.168.12.142:8096/health`.
