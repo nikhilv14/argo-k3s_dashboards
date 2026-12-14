@@ -7,6 +7,10 @@
 # (argo-immich-tieredstorage/monitoring, etc.) don't need stack-specific labels.
 prometheus:
   prometheusSpec:
+    # TEMPORARY 2026-12-14: paused so the TrueNAS free queue can drain and the stale
+    # prometheus zvol snapshots can be destroyed without competing writes. Revert to the
+    # chart default (1) once the NAS is quiet -- this line is not a desired end state.
+    replicas: 0
     # Extra secrets mounted at /etc/prometheus/secrets/<name>/ so scrape jobs can
     # read credentials with `credentials_file` instead of putting them in git.
     secrets:
