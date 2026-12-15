@@ -17,6 +17,13 @@ prometheus:
     # 50GB keeps ~10 GiB free on the 60Gi volume (Prometheus reads GB as 2^30).
     retentionSize: 50GB
     scrapeInterval: 30s
+    # TSDB is transient data -- 30 days of metrics nothing restores from a snapshot.
+    # Keep it on node-local NVMe instead of iSCSI on the NAS spindles: this is the
+    # single highest-churn writer in the cluster and it was the reason k3s_pool
+    # never went quiet. Trade: node-bound, so pin it to one node explicitly.
+    nodeSelector:
+      kubernetes.io/hostname: k3s-server-hp-g9
+
     resources:
       requests:
         cpu: 100m
@@ -31,7 +38,7 @@ prometheus:
     storageSpec:
       volumeClaimTemplate:
         spec:
-          storageClassName: truenas-iscsi
+          storageClassName: local-path
           accessModes: ["ReadWriteOnce"]
           resources:
             requests:
