@@ -223,7 +223,7 @@ data:
     KEY = base64.b64decode(AZKEY)
 
 
-    def sign_headers(verb, container, path, query=""):
+    def sign_headers(verb, container, path, query="", clen="", ctype=""):
         now = datetime.datetime.now(datetime.timezone.utc).strftime("%a, %d %b %Y %H:%M:%S GMT")
         enc = urllib.parse.quote(path or "", safe="/")
         ch = "x-ms-date:%s\nx-ms-version:%s\n" % (now, VER)
@@ -231,13 +231,18 @@ data:
         for kv in sorted([q for q in query.split("&") if q]):
             k, v = (kv.split("=", 1) + [""])[:2]
             cr += "\n%s:%s" % (k, urllib.parse.unquote(v))
-        sts = "%s\n\n\n\n\n\n\n\n\n\n\n\n%s%s" % (verb, ch, cr)
+        # Content-Length and Content-Type are non-empty on PUT, so they must sit in slots 4 and 6
+        # of the string-to-sign — leaving them blank makes every upload 403.
+        parts = [verb, "", "", clen, "", ctype, "", "", "", "", "", ""]
+        sts = "\n".join(parts) + "\n" + ch + cr
         sig = base64.b64encode(hmac.new(KEY, sts.encode(), hashlib.sha256).digest()).decode()
         return now, sig, enc
 
 
     def blob_request(verb, path, query="", data=None, tier=None, ctype=""):
-        now, sig, enc = sign_headers(verb, CONTAINER, path, query)
+        now, sig, enc = sign_headers(verb, CONTAINER, path, query,
+                                     clen=str(len(data)) if data else "",
+                                     ctype=ctype if data is not None else "")
         h = {"x-ms-date": now, "x-ms-version": VER, "Authorization": "SharedKey %s:%s" % (ACCT, sig)}
         if tier:
             h["x-ms-access-tier"] = tier
