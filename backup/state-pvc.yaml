@@ -1,0 +1,11 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: backup-state
+  namespace: backup
+spec:
+  accessModes: [ReadWriteMany]
+  storageClassName: truenas-nfs
+  resources:
+    requests:
+      storage: 2Gi

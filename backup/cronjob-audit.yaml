@@ -1,0 +1,58 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: backup-audit
+  namespace: backup
+spec:
+  # weekly, Monday morning — same slot as the Hermes job it replaces
+  schedule: "30 7 * * 1"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 1800
+      template:
+        spec:
+          restartPolicy: Never
+          securityContext:
+            runAsUser: 0
+          containers:
+            - name: audit
+              image: python:3.12-slim
+              command: ["/bin/sh", "-c"]
+              args:
+                - |
+                  set -e
+                  if [ ! -d /state/pylibs/azure ]; then
+                    echo "bootstrapping python deps into /state/pylibs (first run only)"
+                    pip install --quiet --target /state/pylibs azure-storage-blob
+                  fi
+                  exec python3 /scripts/backup-audit.py "$@"
+                - --
+              env:
+                - name: PYTHONPATH
+                  value: /state/pylibs
+                - name: PIP_CACHE_DIR
+                  value: /state/pipcache
+              volumeMounts:
+                - name: scripts
+                  mountPath: /scripts
+                  readOnly: true
+                - name: credentials
+                  mountPath: /secrets
+                  readOnly: true
+                - name: state
+                  mountPath: /state
+          volumes:
+            - name: scripts
+              configMap:
+                name: backup-scripts
+            - name: credentials
+              secret:
+                secretName: backup-credentials
+                defaultMode: 0400
+            - name: state
+              persistentVolumeClaim:
+                claimName: backup-state

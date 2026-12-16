@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""Backup-chain audit — runs in k8s (CronJob backup-audit), replaces the .118 Hermes job.
+
+Checks every chain end to end and posts to #general only when something needs attention
+(or always with --post-all). Credentials come from files mounted from a SealedSecret:
+
+  /root/azure-account-key   nasxeon storage key
+  /root/truenas-api-key     TrueNAS API key
+  /root/pve-token           PVE token file ("token ID: ..." / "secret: ...")
+  /root/discord-webhook     #general webhook
+"""
+import datetime, json, os, ssl, sys, urllib.error, urllib.parse, urllib.request
+
+AZ_ACCT = "nasxeon"
+WH = open("/secrets/discord-webhook").read().strip()
+AZKEY = open("/secrets/azure-account-key").read().strip()
+TKEY = open("/secrets/truenas-api-key").read().strip()
+TN = "https://192.168.12.50/api/v2.0"
+PVE = "https://192.168.12.130:8006/api2/json"
+CTX = ssl.create_default_context(); CTX.check_hostname = False; CTX.verify_mode = ssl.CERT_NONE
+NOW = datetime.datetime.now(datetime.timezone.utc)
+results = []
+
+
+def chk(name, ok, detail, warn=False):
+    results.append(("WARN" if (warn and not ok) else ("PASS" if ok else "FAIL"), name, detail))
+
+
+def tn(ep, method="GET", payload=None):
+    d = json.dumps(payload).encode() if payload is not None else None
+    r = urllib.request.Request(TN + ep, data=d, method=method,
+                               headers={"Authorization": "Bearer " + TKEY,
+                                        "Content-Type": "application/json"})
+    try:
+        return json.load(urllib.request.urlopen(r, timeout=90, context=CTX))
+    except urllib.error.HTTPError as e:
+        return {"__http__": e.code}
+    except Exception as e:
+        return {"__error__": str(e)[:120]}
+
+
+def pve(ep):
+    txt = open("/secrets/pve-token").read()
+    tid = [l.split(":", 1)[1].strip() for l in txt.splitlines() if l.startswith("token ID")][0]
+    sec = [l.split(":", 1)[1].strip() for l in txt.splitlines() if l.startswith("secret")][0]
+    r = urllib.request.Request(PVE + ep, headers={"Authorization": "PVEAPIToken=%s=%s" % (tid, sec)})
+    try:
+        return json.load(urllib.request.urlopen(r, timeout=60, context=CTX)).get("data")
+    except Exception as e:
+        return {"__error__": str(e)[:120]}
+
+
+def az_list(container, prefix=""):
+    """(name, size, last_modified) for every blob under prefix, using the account key."""
+    import base64, email.utils, hashlib, hmac, xml.etree.ElementTree as ET
+    key = base64.b64decode(AZKEY)
+    out, marker = [], ""
+    while True:
+        q = "restype=container&comp=list&maxresults=5000"
+        if prefix:
+            q += "&prefix=" + urllib.parse.quote(prefix)
+        if marker:
+            q += "&marker=" + urllib.parse.quote(marker)
+        now = datetime.datetime.now(datetime.timezone.utc).strftime("%a, %d %b %Y %H:%M:%S GMT")
+        canon_h = "x-ms-date:%s\nx-ms-version:2021-12-02\n" % now
+        canon_r = "/%s/%s" % (AZ_ACCT, container)
+        for kv in sorted(q.split("&")):
+            k, v = (kv.split("=", 1) + [""])[:2]
+            canon_r += "\n%s:%s" % (k, urllib.parse.unquote(v))
+        sts = "GET\n\n\n\n\n\n\n\n\n\n\n\n" + canon_h + canon_r
+        sig = base64.b64encode(hmac.new(key, sts.encode(), hashlib.sha256).digest()).decode()
+        url = "https://%s.blob.core.windows.net/%s?%s" % (AZ_ACCT, container, q)
+        req = urllib.request.Request(url, headers={"x-ms-date": now, "x-ms-version": "2021-12-02",
+                                                   "Authorization": "SharedKey %s:%s" % (AZ_ACCT, sig)})
+        try:
+            root = ET.fromstring(urllib.request.urlopen(req, timeout=90).read())
+        except Exception as e:
+            raise RuntimeError("blob list failed for %s: %s" % (container, str(e)[:120]))
+        for bl in root.iter("Blob"):
+            n = bl.findtext("Name"); s = bl.findtext("Properties/Content-Length")
+            lm = bl.findtext("Properties/Last-Modified")
+            if n:
+                out.append((n, int(s or 0),
+                            email.utils.parsedate_to_datetime(lm) if lm else None))
+        m = root.findtext("NextMarker")
+        if not m:
+            break
+        marker = m
+    return out
+
+
+def age_h(ts):
+    if not ts:
+        return None
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=datetime.timezone.utc)
+    return (NOW - ts).total_seconds() / 3600
+
+
+def newest(blobs):
+    return max((b[2] for b in blobs if b[2]), default=None)
+
+
+def main():
+    # --- TrueNAS side
+    pools = tn("/pool")
+    free_gb = 0
+    if isinstance(pools, list):
+        for p in pools:
+            if p.get("name") == "Generic_1TB":
+                free_gb = (p.get("free") or 0) / 2**30
+    chk("pool headroom", free_gb > 800, "%.0f GiB free" % free_gb)
+
+    tasks = tn("/pool/snapshottask")
+    have = {}
+    if isinstance(tasks, list):
+        for t in tasks:
+            if t.get("enabled"):
+                have.setdefault(t.get("dataset"), set()).add(t.get("lifetime_unit"))
+    for ds in ("flash/k8s_iscsi", "flash/vms", "flash/images"):
+        chk("snapshot policy %s" % ds, ds in have, "units: %s" % (",".join(sorted(have.get(ds, []))) or "none"))
+
+    reps = tn("/replication")
+    if isinstance(reps, list):
+        chk("replication tasks", len(reps) >= 3, "%d task(s)" % len(reps))
+
+    # --- PVE vzdumps
+    jobs = pve("/cluster/backup")
+    chk("pve backup jobs", isinstance(jobs, list) and len(jobs) >= 3,
+        "%s job(s)" % (len(jobs) if isinstance(jobs, list) else "?"))
+
+    # --- Azure chains
+    try:
+        etcd = az_list("nas-backup", "etcd/")
+        h = age_h(newest(etcd))
+        chk("etcd archive", h is not None and h < 30,
+            "newest %s" % ("none" if h is None else "%.1fh old (%d blobs)" % (h, len(etcd))), warn=False)
+
+        cfg = az_list("nas-backup", "config/")
+        h = age_h(newest(cfg))
+        chk("pve config bundle", h is not None and h < 45 * 24,
+            "newest %s" % ("none" if h is None else "%.1f days old" % (h / 24)), warn=True)
+
+        photos = az_list("nas-backup", "immich-photos/")
+        h = age_h(newest(photos))
+        chk("immich photos", h is not None and h < 40,
+            "newest %s" % ("none" if h is None else "%.1fh old (%.1f GiB)" % (h, sum(b[1] for b in photos) / 2**30)))
+
+        docs = az_list("nas-backup", "docs/")
+        h = age_h(newest(docs))
+        chk("docs", h is not None and h < 40,
+            "newest %s" % ("none" if h is None else "%.1fh old (%.1f GiB)" % (h, sum(b[1] for b in docs) / 2**30)))
+
+        db = az_list("nas-backup", "immich-db/")
+        h = age_h(newest(db))
+        chk("immich db", h is not None and h < 26,
+            "newest %s (%d cop%s)" % ("none" if h is None else "%.1fh old" % h, len(db),
+                                      "y" if len(db) == 1 else "ies"))
+
+        ha = az_list("ha-backups")
+        h = age_h(newest(ha))
+        chk("home assistant", h is not None and h < 36,
+            "newest %s (%d blob%s)" % ("none" if h is None else "%.1fh old" % h, len(ha),
+                                       "" if len(ha) == 1 else "s"))
+        chk("ha retention", len(ha) <= 2, "%d blob(s), policy keeps 2" % len(ha), warn=True)
+
+        # duplicates should be gone
+        for pre in ("k3s_pool/", "zfs/"):
+            left = az_list("nas-backup", pre)
+            chk("duplicate %s purged" % pre, len(left) == 0, "%d blob(s) left" % len(left), warn=True)
+    except Exception as e:
+        chk("azure inventory", False, str(e)[:150])
+
+    # --- report
+    bad = [r for r in results if r[0] == "FAIL"]
+    warn = [r for r in results if r[0] == "WARN"]
+    lines = ["**Backup audit — %s**" % NOW.strftime("%d %b %Y"),
+             "%d pass, %d warn, %d fail" % (len(results) - len(bad) - len(warn), len(warn), len(bad))]
+    for st, name, detail in results:
+        if st != "PASS" or "--post-all" in sys.argv:
+            lines.append("%s %s — %s" % ({"FAIL": "❌", "WARN": "⚠️", "PASS": "✅"}[st], name, detail))
+    text = "\n".join(lines)
+    print(text)
+    if bad or warn or "--post-all" in sys.argv:
+        body = json.dumps({"content": text[:1900], "allowed_mentions": {"parse": []}}).encode()
+        try:
+            urllib.request.urlopen(urllib.request.Request(
+                WH, data=body, headers={"Content-Type": "application/json",
+                                        "User-Agent": "HermesAudit/2.0"}), timeout=30)
+        except Exception as e:
+            print("discord post failed:", e)
+
+
+if __name__ == "__main__":
+    main()
