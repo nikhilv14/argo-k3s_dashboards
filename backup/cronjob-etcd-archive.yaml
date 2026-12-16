@@ -1,0 +1,61 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: etcd-archive
+  namespace: backup
+spec:
+  schedule: "0 7 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 1800
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: archive
+              image: python:3.12-slim
+              command: ["/bin/sh", "-c"]
+              args:
+                - |
+                  set -e
+                  if [ ! -d /state/pylibs/azure ]; then
+                    pip install --quiet --target /state/pylibs azure-storage-blob
+                  fi
+                  exec python3 /scripts/etcd-archive.py "$@"
+                - --
+              env:
+                - name: PYTHONPATH
+                  value: /state/pylibs
+                - name: PIP_CACHE_DIR
+                  value: /state/pipcache
+              volumeMounts:
+                - name: scripts
+                  mountPath: /scripts
+                  readOnly: true
+                - name: credentials
+                  mountPath: /secrets
+                  readOnly: true
+                - name: state
+                  mountPath: /state
+                - name: collected
+                  mountPath: /collected
+                  readOnly: true
+          volumes:
+            - name: scripts
+              configMap:
+                name: backup-scripts
+            - name: credentials
+              secret:
+                secretName: backup-credentials
+                defaultMode: 0400
+            - name: state
+              persistentVolumeClaim:
+                claimName: backup-state
+            - name: collected
+              nfs:
+                server: 192.168.12.50
+                path: /mnt/Generic_1TB/backups/k3s-etcd

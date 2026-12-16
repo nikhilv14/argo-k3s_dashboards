@@ -1,0 +1,47 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: etcd-snapshot-collector
+  namespace: backup
+spec:
+  selector:
+    matchLabels:
+      app: etcd-snapshot-collector
+  template:
+    metadata:
+      labels:
+        app: etcd-snapshot-collector
+    spec:
+      # control-plane nodes only: that is where k3s keeps the etcd snapshots
+      nodeSelector:
+        node-role.kubernetes.io/control-plane: "true"
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+      containers:
+        - name: collector
+          image: busybox:1.36
+          command: ["/bin/sh", "/scripts/etcd-collector.sh"]
+          volumeMounts:
+            - name: snapshots
+              mountPath: /snapshots
+              readOnly: true
+            - name: shared
+              mountPath: /collect
+            - name: scripts
+              mountPath: /scripts
+              readOnly: true
+      volumes:
+        - name: snapshots
+          hostPath:
+            path: /var/lib/rancher/k3s/server/db/snapshots
+            type: DirectoryOrCreate
+        - name: shared
+          nfs:
+            server: 192.168.12.50
+            path: /mnt/Generic_1TB/backups/k3s-etcd
+        - name: scripts
+          configMap:
+            name: backup-scripts
+            defaultMode: 0755
