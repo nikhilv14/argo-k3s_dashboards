@@ -21,7 +21,7 @@ spec:
               image: python:3.12-slim
               command: ["/bin/sh", "-c"]
               args:
-                - exec python3 /scripts/ha-retention.py --container ha-backups --keep 2 --apply "$@"
+                - exec python3 /scripts/ha-retention.py --keep 2 --apply "$@"
                 - --
               volumeMounts:
                 - {name: scripts, mountPath: /scripts, readOnly: true}
