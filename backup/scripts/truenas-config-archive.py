@@ -42,8 +42,11 @@ def az(verb, path="", query="", data=None, ctype="", timeout=300):
     now = datetime.datetime.now(datetime.timezone.utc).strftime("%a, %d %b %Y %H:%M:%S GMT")
     h = {"x-ms-date": now, "x-ms-version": VER}
     if data is not None:
+        # the header and the string-to-sign must carry the SAME Content-Type, so resolve the
+        # default into the variable rather than only into the header
+        ctype = ctype or "application/octet-stream"
         h["x-ms-blob-type"] = "BlockBlob"
-        h["Content-Type"] = ctype or "application/octet-stream"
+        h["Content-Type"] = ctype
         h["Content-Length"] = str(len(data))
     ch = "".join("%s:%s\n" % (k.lower(), h[k]) for k in sorted(h) if k.lower().startswith("x-ms-"))
     enc = urllib.parse.quote(path or "", safe="/")
