@@ -1,0 +1,40 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: truenas-config-archive
+  namespace: backup
+spec:
+  # weekly, Sunday 05:00 — clear of the Sunday 04:20 vzdump
+  schedule: "0 5 * * 0"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 1800
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: archive
+              image: python:3.12-slim
+              command: ["/bin/sh", "-c"]
+              args:
+                - |
+                  set -e
+                  apt-get -qq update >/dev/null 2>&1 || true
+                  apt-get -qq install -y zstd openssl >/dev/null 2>&1 || true
+                  exec python3 /scripts/truenas-config-archive.py "$@"
+                - --
+              volumeMounts:
+                - {name: scripts, mountPath: /scripts, readOnly: true}
+                - {name: credentials, mountPath: /secrets, readOnly: true}
+                - {name: staging, mountPath: /mnt/Generic_1TB/backups/azure-staging}
+          volumes:
+            - name: scripts
+              configMap: {name: backup-scripts}
+            - name: credentials
+              secret: {secretName: backup-credentials, defaultMode: 0400}
+            - name: staging
+              nfs: {server: 192.168.12.50, path: /mnt/Generic_1TB/backups/azure-staging}
