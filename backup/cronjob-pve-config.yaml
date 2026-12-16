@@ -1,0 +1,55 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: pve-config-archive
+  namespace: backup
+spec:
+  # monthly, 1st at 06:00 — same slot as the Hermes job it replaces
+  schedule: "0 6 1 * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 1800
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: archive
+              image: python:3.12-slim
+              command: ["/bin/sh", "-c"]
+              args:
+                - |
+                  set -e
+                  if [ ! -d /state/pylibs/azure ]; then
+                    pip install --quiet --target /state/pylibs azure-storage-blob
+                  fi
+                  exec python3 /scripts/pve-config-archive.py "$@"
+                - --
+              env:
+                - name: PYTHONPATH
+                  value: /state/pylibs
+                - name: PIP_CACHE_DIR
+                  value: /state/pipcache
+              volumeMounts:
+                - name: scripts
+                  mountPath: /scripts
+                  readOnly: true
+                - name: credentials
+                  mountPath: /secrets
+                  readOnly: true
+                - name: state
+                  mountPath: /state
+          volumes:
+            - name: scripts
+              configMap:
+                name: backup-scripts
+            - name: credentials
+              secret:
+                secretName: backup-credentials
+                defaultMode: 0400
+            - name: state
+              persistentVolumeClaim:
+                claimName: backup-state
