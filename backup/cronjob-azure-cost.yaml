@@ -1,0 +1,55 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: azure-cost-review
+  namespace: backup
+spec:
+  # monthly, 1st at 09:00 — same slot as the Hermes job it replaces
+  schedule: "0 9 1 * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 2400
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: review
+              image: python:3.12-slim
+              command: ["/bin/sh", "-c"]
+              args:
+                - |
+                  set -e
+                  if [ ! -d /state/pylibs/msal ]; then
+                    pip install --quiet --target /state/pylibs msal azure-storage-blob
+                  fi
+                  exec python3 /scripts/azure_monthly_review.py --post "$@"
+                - --
+              env:
+                - name: PYTHONPATH
+                  value: /state/pylibs:/scripts
+                - name: PIP_CACHE_DIR
+                  value: /state/pipcache
+              volumeMounts:
+                - name: scripts
+                  mountPath: /scripts
+                  readOnly: true
+                - name: credentials
+                  mountPath: /secrets
+                  readOnly: true
+                - name: state
+                  mountPath: /state
+          volumes:
+            - name: scripts
+              configMap:
+                name: backup-scripts
+            - name: credentials
+              secret:
+                secretName: backup-credentials
+                defaultMode: 0400
+            - name: state
+              persistentVolumeClaim:
+                claimName: backup-state
