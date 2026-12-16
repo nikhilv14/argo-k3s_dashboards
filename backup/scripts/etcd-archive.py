@@ -24,37 +24,35 @@ AZKEY = open("/secrets/azure-account-key").read().strip()
 KEY = base64.b64decode(AZKEY)
 
 
-def sign_headers(verb, container, path, query="", clen="", ctype=""):
+def blob_request(verb, path, query="", data=None, tier=None):
+    """Signed SharedKey request. Two things bite here and both give a bare 403:
+    every x-ms-* header must appear in the canonical headers (sorted, lowercased), and
+    Content-Length/Content-Type must sit in slots 4 and 6 of the string-to-sign."""
     now = datetime.datetime.now(datetime.timezone.utc).strftime("%a, %d %b %Y %H:%M:%S GMT")
-    enc = urllib.parse.quote(path or "", safe="/")
-    ch = "x-ms-date:%s\nx-ms-version:%s\n" % (now, VER)
-    cr = "/%s/%s/%s" % (ACCT, container, enc)
-    for kv in sorted([q for q in query.split("&") if q]):
-        k, v = (kv.split("=", 1) + [""])[:2]
-        cr += "\n%s:%s" % (k, urllib.parse.unquote(v))
-    # Content-Length and Content-Type are non-empty on PUT, so they must sit in slots 4 and 6
-    # of the string-to-sign — leaving them blank makes every upload 403.
-    parts = [verb, "", "", clen, "", ctype, "", "", "", "", "", ""]
-    sts = "\n".join(parts) + "\n" + ch + cr
-    sig = base64.b64encode(hmac.new(KEY, sts.encode(), hashlib.sha256).digest()).decode()
-    return now, sig, enc
-
-
-def blob_request(verb, path, query="", data=None, tier=None, ctype=""):
-    now, sig, enc = sign_headers(verb, CONTAINER, path, query,
-                                 clen=str(len(data)) if data else "",
-                                 ctype=ctype if data is not None else "")
-    h = {"x-ms-date": now, "x-ms-version": VER, "Authorization": "SharedKey %s:%s" % (ACCT, sig)}
+    h = {"x-ms-date": now, "x-ms-version": VER}
+    ctype = ""
     if tier:
         h["x-ms-access-tier"] = tier
     if data is not None:
+        ctype = "application/octet-stream"
         h["x-ms-blob-type"] = "BlockBlob"
-        h["Content-Type"] = ctype or "application/octet-stream"
+        h["Content-Type"] = ctype
         h["Content-Length"] = str(len(data))
+    ch = "".join("%s:%s\n" % (k.lower(), h[k]) for k in sorted(h) if k.lower().startswith("x-ms-"))
+    enc = urllib.parse.quote(path or "", safe="/")
+    cr = "/%s/%s/%s" % (ACCT, CONTAINER, enc)
+    for kv in sorted([q for q in query.split("&") if q]):
+        k, v = (kv.split("=", 1) + [""])[:2]
+        cr += "\n%s:%s" % (k, urllib.parse.unquote(v))
+    parts = [verb, "", "", h.get("Content-Length", ""), "", ctype, "", "", "", "", "", ""]
+    sts = "\n".join(parts) + "\n" + ch + cr
+    sig = base64.b64encode(hmac.new(KEY, sts.encode(), hashlib.sha256).digest()).decode()
+    h["Authorization"] = "SharedKey %s:%s" % (ACCT, sig)
     url = "https://%s.blob.core.windows.net/%s/%s" % (ACCT, CONTAINER, enc)
     if query:
         url += "?" + query
-    return urllib.request.urlopen(urllib.request.Request(url, data=data, headers=h, method=verb), timeout=300)
+    return urllib.request.urlopen(urllib.request.Request(url, data=data, headers=h, method=verb),
+                                  timeout=300)
 
 
 def list_prefix(prefix):
