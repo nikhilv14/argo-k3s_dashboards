@@ -1,0 +1,33 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: ha-retention
+  namespace: backup
+spec:
+  # an hour after HA's own 05:31 automatic backup, keep the 2 newest
+  schedule: "30 6 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 1800
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: retention
+              image: python:3.12-slim
+              command: ["/bin/sh", "-c"]
+              args:
+                - exec python3 /scripts/ha-retention.py --container ha-backups --keep 2 --apply "$@"
+                - --
+              volumeMounts:
+                - {name: scripts, mountPath: /scripts, readOnly: true}
+                - {name: credentials, mountPath: /secrets, readOnly: true}
+          volumes:
+            - name: scripts
+              configMap: {name: backup-scripts}
+            - name: credentials
+              secret: {secretName: backup-credentials, defaultMode: 0400}
