@@ -1,0 +1,46 @@
+# Immich photo library, Docs and the db dump to Azure. Replaces /etc/cron.d/immich-azure on the NAS.
+# The three sources are mounted at their original absolute paths on purpose: the delta manifests
+# are keyed on those paths, so changing them would re-upload the whole archive.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: immich-sync-photos
+  namespace: backup
+spec:
+  schedule: "45 3 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 14400
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: sync
+              image: python:3.12-slim
+              command: ["/bin/sh", "-c"]
+              args:
+                - |
+                  set -e
+                  # same binaries the NAS cron used, so the ABK1 objects stay byte-identical
+                  apt-get -qq update >/dev/null 2>&1 || true
+                  apt-get -qq install -y zstd openssl >/dev/null 2>&1 || true
+                  exec python3 /scripts/immich-azure-sync.py --photos "$@"
+                - --
+              volumeMounts:
+                - {name: scripts, mountPath: /scripts, readOnly: true}
+                - {name: credentials, mountPath: /secrets, readOnly: true}
+                - {name: library, mountPath: /mnt/Generic_1TB/k3s_pool/k8s-nfs/vols/pvc-58703ee0-d9a1-4d31-8761-2efdf21a7e61, readOnly: true}
+                - {name: staging, mountPath: /mnt/Generic_1TB/backups/azure-staging}
+          volumes:
+            - name: scripts
+              configMap: {name: backup-scripts}
+            - name: credentials
+              secret: {secretName: backup-credentials, defaultMode: 0400}
+            - name: library
+              nfs: {server: 192.168.12.50, path: /mnt/Generic_1TB/k3s_pool/k8s-nfs/vols/pvc-58703ee0-d9a1-4d31-8761-2efdf21a7e61, readOnly: true}
+            - name: staging
+              nfs: {server: 192.168.12.50, path: /mnt/Generic_1TB/backups/azure-staging}
