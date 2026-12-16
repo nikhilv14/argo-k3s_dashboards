@@ -104,6 +104,7 @@ def main():
             files[node] = p
 
     if not files:
+        print("FAIL: no snapshots under %s" % SRC)
         post("**etcd archive FAILED** — no snapshots found under %s" % SRC)
         return 1
 
@@ -118,8 +119,14 @@ def main():
         try:
             with open(path, "rb") as fh:
                 blob_request("PUT", blob, data=fh.read(), tier="Archive")
+            print("uploaded %s (%d MiB)" % (blob, size // 2**20))
             uploaded.append("%s (%d MiB)" % (node, size // 2**20))
+        except urllib.error.HTTPError as e:
+            detail = "%s %s" % (e.code, e.read().decode()[:140])
+            print("upload failed %s: %s" % (blob, detail))
+            failed.append("%s: %s" % (node, detail))
         except Exception as e:
+            print("upload failed %s: %s" % (blob, str(e)[:140]))
             failed.append("%s: %s" % (node, str(e)[:80]))
 
     # prune per node in Azure
@@ -136,6 +143,9 @@ def main():
             except Exception:
                 pass
 
+    print("newest per node: %s" % {k: os.path.basename(v) for k, v in files.items()})
+    print("uploaded=%d present=%d failed=%d pruned=%d"
+          % (len(uploaded), len(present), len(failed), pruned))
     if failed:
         post("**etcd archive PARTIAL** %d uploaded, %d already archived, %d failed — %s"
              % (len(uploaded), len(present), len(failed), "; ".join(failed)[:600]))
