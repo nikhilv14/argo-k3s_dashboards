@@ -157,6 +157,14 @@ def main():
             "newest %s (%d cop%s)" % ("none" if h is None else "%.1fh old" % h, len(db),
                                       "y" if len(db) == 1 else "ies"))
 
+        tcfg = az_list("nas-backup", "configs/truenas/")
+        h = age_h(newest(tcfg))
+        chk("truenas config", h is not None and h < 10 * 24,
+            "newest %s (%d blob%s)" % ("none" if h is None else "%.1f days old" % (h / 24), len(tcfg),
+                                       "" if len(tcfg) == 1 else "s"))
+        chk("truenas config retention", len(tcfg) <= 2,
+            "%d blob(s), policy keeps 2" % len(tcfg), warn=True)
+
         ha = az_list("ha-backups")
         h = age_h(newest(ha))
         chk("home assistant", h is not None and h < 36,
