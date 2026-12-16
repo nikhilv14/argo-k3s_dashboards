@@ -58,7 +58,8 @@ def az(verb, path="", query="", data=None, ctype="", timeout=300):
     url = "https://%s.blob.core.windows.net/%s/%s" % (ACCT, CONTAINER, enc)
     if query:
         url += "?" + query
-    return urllib.request.urlopen(urllib.request.Request(url, headers=h, method=verb), timeout=timeout)
+    return urllib.request.urlopen(urllib.request.Request(url, data=data, headers=h, method=verb),
+                                  timeout=timeout)
 
 
 def list_prefix(prefix):
