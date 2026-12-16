@@ -191,17 +191,15 @@ data:
 
         tasks = trueNAS_health()
         bad = [t for t in tasks if t['enabled'] and t['state'] not in ('SUCCESS', 'RUNNING', 'never-run')]
-        lines.append('**Cloud sync:** ' + '; '.join(
-            '%s=%s%s' % (t['desc'], t['state'], '' if t['enabled'] else ' (disabled)') for t in tasks))
+        lines.append('**Cloud sync:** ' + ('; '.join(
+            '%s=%s%s' % (t['desc'], t['state'], '' if t['enabled'] else ' (disabled)') for t in tasks)
+            or 'none — TrueNAS cloudsync retired, backup jobs run in the cluster (namespace backup)'))
         if bad:
             lines.append('ACTION NEEDED: failed sync task(s) — ' +
                          '; '.join('%s: %s' % (t['desc'], t['error']) for t in bad))
 
-        arch = archive_health()
-        if arch:
-            lines.append('**ZFS cold archive:**')
-            for a in arch[:6]:
-                lines.append('  • ' + a)
+        # the zfs/ cold archive was retired with the TrueNAS cloudsync job; the new chains
+        # (immich-photos, docs, immich-db, ha-backups) are age-checked by the backup-audit CronJob
         return '\n'.join(lines), tot, ptot, bad
 
     def post(text):
