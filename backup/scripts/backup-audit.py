@@ -141,15 +141,30 @@ def main():
         chk("pve config bundle", h is not None and h < 45 * 24,
             "newest %s" % ("none" if h is None else "%.1f days old" % (h / 24)), warn=True)
 
+        # Delta syncs only upload on change, so "newest blob" is the wrong liveness signal: a
+        # quiet directory would read as a failure. The manifest is rewritten at the end of every
+        # successful run, so its mtime is the "the job ran" proof; blob age stays as content info.
+        import time as _t
+
+        def sync_age(label):
+            pth = "/staging/manifests/.manifest-%s.json" % label
+            return (_t.time() - os.path.getmtime(pth)) / 3600 if os.path.exists(pth) else None
+
         photos = az_list("nas-backup", "immich-photos/")
         h = age_h(newest(photos))
-        chk("immich photos", h is not None and h < 40,
-            "newest %s" % ("none" if h is None else "%.1fh old (%.1f GiB)" % (h, sum(b[1] for b in photos) / 2**30)))
+        sa = sync_age("photos")
+        chk("immich photos", sa is not None and sa < 26,
+            "last sync %s, newest blob %s" % ("never" if sa is None else "%.1fh ago" % sa,
+                                              "none" if h is None else "%.1fh old (%.1f GiB)"
+                                              % (h, sum(b[1] for b in photos) / 2**30)))
 
         docs = az_list("nas-backup", "docs/")
         h = age_h(newest(docs))
-        chk("docs", h is not None and h < 40,
-            "newest %s" % ("none" if h is None else "%.1fh old (%.1f GiB)" % (h, sum(b[1] for b in docs) / 2**30)))
+        sa = sync_age("docs")
+        chk("docs", sa is not None and sa < 26,
+            "last sync %s, newest blob %s" % ("never" if sa is None else "%.1fh ago" % sa,
+                                              "none" if h is None else "%.1fh old (%.1f GiB)"
+                                              % (h, sum(b[1] for b in docs) / 2**30)))
 
         db = az_list("nas-backup", "immich-db/")
         h = age_h(newest(db))
