@@ -45,6 +45,9 @@ spec:
                   readOnly: true
                 - name: state
                   mountPath: /state
+                - name: staging
+                  mountPath: /staging
+                  readOnly: true
           volumes:
             - name: scripts
               configMap:
@@ -56,3 +59,8 @@ spec:
             - name: state
               persistentVolumeClaim:
                 claimName: backup-state
+            - name: staging
+              nfs:
+                server: 192.168.12.50
+                path: /mnt/Generic_1TB/backups/azure-staging
+                readOnly: true

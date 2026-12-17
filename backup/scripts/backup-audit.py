@@ -179,6 +179,28 @@ def main():
     except Exception as e:
         chk("azure inventory", False, str(e)[:150])
 
+    # --- OpenWrt router configs: routers land these in the NAS staging dir every morning
+    import glob, time as _t
+    owdir = "/staging/configs/openwrt"
+    if not os.path.isdir(owdir):
+        chk("openwrt configs", False, "not configured yet — no archives in %s" % owdir, warn=True)
+    else:
+        ow = {}
+        for path in glob.glob(os.path.join(owdir, "*-config-*.tar.gz")):
+            host = os.path.basename(path).split("-config-")[0]
+            mt = os.path.getmtime(path)
+            if host not in ow or mt > ow[host]:
+                ow[host] = mt
+        ages = sorted((h, (_t.time() - mt) / 3600) for h, mt in ow.items())
+        stale = [h for h, a in ages if a >= 26]
+        detail = "%d host(s): %s" % (len(ages), ", ".join("%s %.1fh" % (h, a) for h, a in ages) or "none")
+        if not ages:
+            chk("openwrt configs", False, "no router archive landed in %s yet" % owdir, warn=True)
+        elif stale:
+            chk("openwrt configs", False, "stale: %s" % detail)
+        else:
+            chk("openwrt configs", len(ages) >= 4, detail, warn=len(ages) < 4)
+
     # --- report
     bad = [r for r in results if r[0] == "FAIL"]
     warn = [r for r in results if r[0] == "WARN"]
