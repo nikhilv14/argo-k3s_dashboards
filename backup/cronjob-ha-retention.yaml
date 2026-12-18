@@ -5,7 +5,9 @@ metadata:
   namespace: backup
 spec:
   # an hour after HA's own 05:31 automatic backup, keep the 2 newest
-  schedule: "30 6 * * *"
+  # every 6h, not just after the 05:31 HA run: a manual backup otherwise leaves an extra
+  # copy sitting in the account for a day (audit warns above 2)
+  schedule: "0 */6 * * *"
   concurrencyPolicy: Forbid
   successfulJobsHistoryLimit: 2
   failedJobsHistoryLimit: 3
