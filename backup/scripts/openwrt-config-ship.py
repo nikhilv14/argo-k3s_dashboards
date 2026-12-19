@@ -33,12 +33,14 @@ def log(msg):
 
 
 # ---------- Azure SharedKey (same signing rules as the other backup jobs) ----------
-def az(verb, path="", query="", data=None, ctype="", timeout=300):
+def az(verb, path="", query="", data=None, ctype="", timeout=300, tier=None):
     now = datetime.datetime.now(datetime.timezone.utc).strftime("%a, %d %b %Y %H:%M:%S GMT")
     h = {"x-ms-date": now, "x-ms-version": VER}
     if data is not None:
         ctype = ctype or "application/octet-stream"
         h["x-ms-blob-type"] = "BlockBlob"
+        if tier:
+            h["x-ms-access-tier"] = tier
         h["Content-Type"] = ctype
         h["Content-Length"] = str(len(data))
     ch = "".join("%s:%s\n" % (k.lower(), h[k]) for k in sorted(h) if k.lower().startswith("x-ms-"))
@@ -132,7 +134,7 @@ def main():
             with open(os.path.join(SRC, name), "rb") as fh:
                 tar = fh.read()
             try:
-                az("PUT", blob, data=encrypt(tar, compress_level=3))
+                az("PUT", blob, data=encrypt(tar, compress_level=3), tier="Hot")
             except urllib.error.HTTPError as e:
                 log("upload failed %s: %s" % (blob, e.code))
                 failed += 1

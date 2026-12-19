@@ -38,7 +38,7 @@ def log(msg):
 
 
 # ---------- Azure (SharedKey) ----------
-def az(verb, path="", query="", data=None, ctype="", timeout=300):
+def az(verb, path="", query="", data=None, ctype="", timeout=300, tier=None):
     now = datetime.datetime.now(datetime.timezone.utc).strftime("%a, %d %b %Y %H:%M:%S GMT")
     h = {"x-ms-date": now, "x-ms-version": VER}
     if data is not None:
@@ -46,6 +46,8 @@ def az(verb, path="", query="", data=None, ctype="", timeout=300):
         # default into the variable rather than only into the header
         ctype = ctype or "application/octet-stream"
         h["x-ms-blob-type"] = "BlockBlob"
+        if tier:
+            h["x-ms-access-tier"] = tier
         h["Content-Type"] = ctype
         h["Content-Length"] = str(len(data))
     ch = "".join("%s:%s\n" % (k.lower(), h[k]) for k in sorted(h) if k.lower().startswith("x-ms-"))
@@ -157,7 +159,7 @@ def main():
     # 2. encrypted offsite copy
     blob = PREFIX + stem + ".tar.zst.enc"
     enc = encrypt(tar, compress_level=3)
-    az("PUT", blob, data=enc)
+    az("PUT", blob, data=enc, tier="Hot")
     log("uploaded %s (%d bytes encrypted, %.0f%% of plaintext)"
         % (blob, len(enc), 100.0 * len(enc) / len(tar)))
 
