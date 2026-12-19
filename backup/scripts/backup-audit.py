@@ -180,6 +180,21 @@ def main():
         chk("truenas config retention", len(tcfg) <= 2,
             "%d blob(s), policy keeps 2" % len(tcfg), warn=True)
 
+        owaz = az_list("nas-backup", "configs/openwrt/")
+        hosts_az = {}
+        for name, _size, lm in owaz:
+            rest = name[len("configs/openwrt/"):]
+            h = rest.split("/")[0] if "/" in rest else "(flat)"
+            if lm and (h not in hosts_az or lm > hosts_az[h]):
+                hosts_az[h] = lm
+        if hosts_az:
+            ages = sorted((h, age_h(lm)) for h, lm in hosts_az.items())
+            chk("openwrt azure", len(ages) >= 4 and all(a is not None and a < 26 for _h, a in ages),
+                "%d host(s): %s" % (len(ages), ", ".join("%s %.1fh" % (h, a or 0) for h, a in ages)),
+                warn=len(ages) < 4)
+        else:
+            chk("openwrt azure", False, "no encrypted router configs uploaded yet", warn=True)
+
         ha = az_list("ha-backups")
         h = age_h(newest(ha))
         chk("home assistant", h is not None and h < 36,
