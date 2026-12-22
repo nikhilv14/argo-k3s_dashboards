@@ -175,7 +175,7 @@ spec:
   sources:
     - repoURL: https://prometheus-community.github.io/helm-charts
       chart: kube-prometheus-stack
-      targetRevision: 93.4.0
+      targetRevision: 96.9.2
       helm:
         valueFiles:
           - $values/infra/kube-prometheus-stack/values.yaml
