@@ -6,4 +6,5 @@ resources:
   - init-configmap.yaml
   - sealed-secret.yaml
   - statefulset.yaml
+  - statefulset-19.yaml
   - service.yaml
