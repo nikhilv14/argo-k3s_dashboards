@@ -14,7 +14,7 @@ spec:
   sources:
     - repoURL: https://charts.jetstack.io
       chart: cert-manager
-      targetRevision: v1.21.3
+      targetRevision: v1.22.0
       helm:
         valueFiles:
           - $values/infra/cert-manager/values.yaml
@@ -75,7 +75,7 @@ spec:
   sources:
     - repoURL: https://metallb.github.io/metallb
       chart: metallb
-      targetRevision: 0.15.3
+      targetRevision: 0.16.2
       helm:
         valueFiles:
           - $values/infra/metallb/values.yaml
