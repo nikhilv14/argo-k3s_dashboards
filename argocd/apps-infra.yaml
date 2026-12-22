@@ -98,7 +98,8 @@ spec:
       prune: true
       selfHeal: true
     syncOptions:
-      - ServerSideApply=true
+      # ServerSideApply temporarily off: the SSA diff dry-run cannot reshape the old
+      # 4-container speaker DaemonSet. Re-enabled once the 0.16 objects are live.
       - CreateNamespace=true
       - RespectIgnoreDifferences=true
       # chart 0.16.2 shrinks the speaker DaemonSet from 4 containers (speaker/frr/reloader/
