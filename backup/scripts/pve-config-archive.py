@@ -86,7 +86,10 @@ def az(verb, path="", query="", data=None, tier=None, timeout=300):
     for kv in sorted([q for q in query.split("&") if q]):
         k, v = (kv.split("=", 1) + [""])[:2]
         cr += "\n%s:%s" % (k, urllib.parse.unquote(v))
-    parts = [verb, "", "", h.get("Content-Length", ""), "", ctype, "", "", "", "", "", ""]
+    cl = h.get("Content-Length", "")
+    if cl == "0":
+        cl = ""  # Azure canonicalises a zero Content-Length to empty in the string-to-sign
+    parts = [verb, "", "", cl, "", ctype, "", "", "", "", "", ""]
     sts = "\n".join(parts) + "\n" + ch + cr
     sig = base64.b64encode(hmac.new(AZKEY, sts.encode(), hashlib.sha256).digest()).decode()
     h["Authorization"] = "SharedKey %s:%s" % (ACCT, sig)
