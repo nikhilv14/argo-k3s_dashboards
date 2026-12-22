@@ -37,7 +37,7 @@ spec:
             fieldRef:
               apiVersion: v1
               fieldPath: status.hostIP
-        image: intel/intel-gpu-plugin:0.37.1
+        image: intel/intel-gpu-plugin:0.37.3
         imagePullPolicy: IfNotPresent
         name: intel-gpu-plugin
         resources:

@@ -38,7 +38,7 @@ spec:
                       - k3s-worker-z690
       containers:
         - name: exporter
-          image: python:3.12-alpine
+          image: python:3.15-alpine
           command: ["python3", "-u", "/opt/backup-exporter.py"]
           env:
             - name: PVE_HOST
