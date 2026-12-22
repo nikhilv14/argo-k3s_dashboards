@@ -12,6 +12,8 @@ backend:
   replicas: 0
 
 loki:
+  image:
+    tag: 3.6.24
   auth_enabled: false
   storage:
     type: filesystem

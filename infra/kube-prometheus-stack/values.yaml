@@ -103,6 +103,8 @@ prometheus:
 # Expose the ArgoCD tracking-id annotation on workloads so we can alert on any
 # deployment/statefulset/daemonset that is NOT managed by ArgoCD (GitOps drift).
 kube-state-metrics:
+  image:
+    tag: v2.21.0
   metricAnnotationsAllowList:
     - deployments=[argocd.argoproj.io/tracking-id]
     - statefulsets=[argocd.argoproj.io/tracking-id]
@@ -257,3 +259,8 @@ kubeApiServer:
 # never finds targets and its rules can't fire.
 kubeEtcd:
   enabled: false
+
+# node-exporter subchart image (distroless suffix comes from the subchart default)
+prometheus-node-exporter:
+  image:
+    tag: v1.13.1

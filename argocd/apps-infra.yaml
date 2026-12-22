@@ -117,10 +117,16 @@ metadata:
     argocd.argoproj.io/sync-wave: "0"
 spec:
   project: infra
-  source:
-    repoURL: https://github.com/kubernetes-csi/csi-driver-nfs.git
-    targetRevision: v4.13.6
-    path: charts/v4.13.6/csi-driver-nfs
+  sources:
+    - repoURL: https://github.com/kubernetes-csi/csi-driver-nfs.git
+      targetRevision: v4.13.6
+      path: charts/v4.13.6/csi-driver-nfs
+      helm:
+        valueFiles:
+          - $values/infra/csi-driver-nfs/values.yaml
+    - repoURL: https://github.com/nikhilv14/argo-k3s_dashboards.git
+      targetRevision: main
+      ref: values
   destination:
     server: https://kubernetes.default.svc
     namespace: kube-system

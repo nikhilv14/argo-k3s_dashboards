@@ -20,6 +20,19 @@ csiDriver:
   fsGroupPolicy: File
 
 controller:
+  # sidecars bumped off the chart defaults (upstream sig-storage releases)
+  externalAttacher:
+    image:
+      tag: v4.13.1
+  externalProvisioner:
+    image:
+      tag: v6.4.1
+  externalResizer:
+    image:
+      tag: v2.3.1
+  externalSnapshotter:
+    image:
+      tag: v8.7.1
   # HA across the 3 control-plane/server nodes (node1, nuc, hp-g9).
   replicaCount: 3
   driver:
@@ -43,6 +56,9 @@ storageClasses:
       detachedVolumesFromSnapshots: "false"
 
 node:
+  driverRegistrar:
+    image:
+      tag: v2.18.1
   driver:
     # Pinned (chart default was :latest).
     image:

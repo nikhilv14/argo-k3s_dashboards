@@ -1,3 +1,6 @@
+image:
+  tag: "3.6.11"
+
 # Promtail DaemonSet: ships all container logs from /var/log/pods to Loki,
 # plus systemd-journald (k3s service logs, kernel, sshd) from the k3s nodes.
 config:
