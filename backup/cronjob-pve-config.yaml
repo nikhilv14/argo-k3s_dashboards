@@ -18,21 +18,15 @@ spec:
           restartPolicy: Never
           containers:
             - name: archive
-              image: python:3.15-slim
+              # postgres:19-alpine only for the alpine base; python3/zstd/openssl added at start
+              image: postgres:19-alpine
               command: ["/bin/sh", "-c"]
               args:
                 - |
                   set -e
-                  if [ ! -d /state/pylibs/azure ]; then
-                    pip install --quiet --target /state/pylibs azure-storage-blob
-                  fi
+                  apk add --no-cache python3 zstd openssl >/dev/null 2>&1
                   exec python3 /scripts/pve-config-archive.py "$@"
                 - --
-              env:
-                - name: PYTHONPATH
-                  value: /state/pylibs
-                - name: PIP_CACHE_DIR
-                  value: /state/pipcache
               volumeMounts:
                 - name: scripts
                   mountPath: /scripts

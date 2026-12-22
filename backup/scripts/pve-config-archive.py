@@ -3,18 +3,28 @@
 backup jobs, users/ACLs, per-node network/DNS/time, and every guest's config — everything
 needed to rebuild the guests onto a fresh host.
 
+The bundle is encrypted with the shared ABK1 format (zstd + AES-256-CTR + sha256 header) and
+landed in Azure Cold tier only after a Hot-tier read-back proves the round trip: the payload
+carries API tokens and cluster secrets and must never sit plaintext in the container.
+
 Migrated from the Hermes job that ran on dev-env .118. Credentials now come from the sealed
 secret mounted at /secrets instead of files in a home directory, and the storage key no longer
 has to be read out of TrueNAS middleware first.
 """
-import datetime, json, os, ssl, sys, tarfile, tempfile, urllib.error, urllib.parse, urllib.request
-from azure.storage.blob import BlobServiceClient, StandardBlobTier
+import base64, datetime, hashlib, hmac, json, os, ssl, subprocess, sys, tarfile, tempfile
+import urllib.error, urllib.parse, urllib.request
+import xml.etree.ElementTree as ET
 
 PVE = "https://192.168.12.130:8006/api2/json"
 ACCT = "nasxeon"
 CONTAINER = "nas-backup"
+PREFIX = "config/pve-config-"
+KEYS_KEEP = 14
+VER = "2021-12-02"
 WH = open("/secrets/discord-webhook").read().strip()
-AZKEY = open("/secrets/azure-account-key").read().strip()
+AZKEY = base64.b64decode(open("/secrets/azure-account-key").read().strip())
+ENCKEY_HEX = open("/secrets/azure-backup-key").read().strip()
+MAGIC = b"ABK1"
 DRY = "--dry-run" in sys.argv
 
 CTX = ssl.create_default_context(); CTX.check_hostname = False; CTX.verify_mode = ssl.CERT_NONE
@@ -52,6 +62,86 @@ def post(msg):
                                     "User-Agent": "HermesPveCfg/2.0"}), timeout=30)
     except Exception as e:
         print("discord post failed:", e)
+
+
+# ---------- Azure (SharedKey) ----------
+def az(verb, path="", query="", data=None, tier=None, timeout=300):
+    now = datetime.datetime.now(datetime.timezone.utc).strftime("%a, %d %b %Y %H:%M:%S GMT")
+    h = {"x-ms-date": now, "x-ms-version": VER}
+    ctype = ""
+    if data is not None:
+        ctype = "application/octet-stream"
+        h["x-ms-blob-type"] = "BlockBlob"
+        h["Content-Type"] = ctype
+        h["Content-Length"] = str(len(data))
+        if tier:
+            h["x-ms-access-tier"] = tier
+    elif verb == "PUT":
+        h["Content-Length"] = "0"
+        if tier:
+            h["x-ms-access-tier"] = tier
+    ch = "".join("%s:%s\n" % (k.lower(), h[k]) for k in sorted(h) if k.lower().startswith("x-ms-"))
+    enc = urllib.parse.quote(path or "", safe="/")
+    cr = "/%s/%s/%s" % (ACCT, CONTAINER, enc)
+    for kv in sorted([q for q in query.split("&") if q]):
+        k, v = (kv.split("=", 1) + [""])[:2]
+        cr += "\n%s:%s" % (k, urllib.parse.unquote(v))
+    parts = [verb, "", "", h.get("Content-Length", ""), "", ctype, "", "", "", "", "", ""]
+    sts = "\n".join(parts) + "\n" + ch + cr
+    sig = base64.b64encode(hmac.new(AZKEY, sts.encode(), hashlib.sha256).digest()).decode()
+    h["Authorization"] = "SharedKey %s:%s" % (ACCT, sig)
+    url = "https://%s.blob.core.windows.net/%s/%s" % (ACCT, CONTAINER, enc)
+    if query:
+        url += "?" + query
+    return urllib.request.urlopen(urllib.request.Request(url, data=data, headers=h, method=verb),
+                                  timeout=timeout)
+
+
+def list_prefix(prefix):
+    out, marker = [], ""
+    while True:
+        q = "restype=container&comp=list&prefix=%s&maxresults=1000" % urllib.parse.quote(prefix)
+        if marker:
+            q += "&marker=" + urllib.parse.quote(marker)
+        root = ET.fromstring(az("GET", "", q).read())
+        for bl in root.iter("Blob"):
+            n = bl.findtext("Name")
+            if n:
+                out.append(n)
+        m = root.findtext("NextMarker")
+        if not m:
+            break
+        marker = m
+    return out
+
+
+# ---------- ABK1 (identical to db-backup.py / immich-azure-sync.py) ----------
+def encrypt(data, compress_level=0):
+    payload = data
+    if compress_level:
+        payload = subprocess.run(["zstd", "-q", "-c", "-%d" % compress_level, "-"],
+                                 input=payload, capture_output=True, check=True).stdout
+    iv = os.urandom(16)
+    ct = subprocess.run(["openssl", "enc", "-aes-256-ctr", "-K", ENCKEY_HEX,
+                         "-iv", iv.hex(), "-nosalt"], input=payload,
+                        capture_output=True, check=True).stdout
+    return MAGIC + iv + hashlib.sha256(data).digest() + ct
+
+
+def decrypt(blob_bytes):
+    if blob_bytes[:4] != MAGIC:
+        raise ValueError("not an ABK1 object")
+    iv, want, ct = blob_bytes[4:20], blob_bytes[20:52], blob_bytes[52:]
+    payload = subprocess.run(["openssl", "enc", "-d", "-aes-256-ctr", "-K", ENCKEY_HEX,
+                              "-iv", iv.hex(), "-nosalt"], input=ct,
+                             capture_output=True, check=True).stdout
+    if hashlib.sha256(payload).digest() == want:
+        return payload
+    plain = subprocess.run(["zstd", "-d", "-q", "-c", "-"], input=payload,
+                           capture_output=True, check=True).stdout
+    if hashlib.sha256(plain).digest() != want:
+        raise ValueError("sha256 mismatch after decompression")
+    return plain
 
 
 def collect():
@@ -102,24 +192,38 @@ def main():
             print("sample:", list(b["guests"])[:5])
             return 0
 
-        cc = BlobServiceClient(account_url="https://%s.blob.core.windows.net" % ACCT,
-                               credential=AZKEY).get_container_client(CONTAINER)
-        blob = "config/pve-config-%s.tar.gz" % stamp
-        with open(tar_path, "rb") as fh:
-            cc.get_blob_client(blob).upload_blob(fh, overwrite=True,
-                                                 standard_blob_tier=StandardBlobTier.COLD,
-                                                 max_concurrency=1)
+        raw = open(tar_path, "rb").read()
+        if raw[257:262] != b"ustar":
+            raise SystemExit("bundle is not a tar (%r)" % raw[257:262])
+        enc = encrypt(raw, compress_level=3)
+        blob = "%s%s.tar.gz.zst.enc" % (PREFIX, stamp)
+        # Hot first so the read-back proof is possible, then Cold tier
+        az("PUT", blob, data=enc, tier="Hot")
+        back = decrypt(az("GET", blob).read())
+        if hashlib.sha256(back).digest() != hashlib.sha256(raw).digest():
+            raise SystemExit("round-trip mismatch — aborting before prune")
+        az("PUT", blob, query="comp=tier", tier="Cold")
 
-        cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=400)
+        # one-time cleanup of legacy plaintext bundles; keep the 14 newest encrypted copies
+        legacy = [n for n in list_prefix(PREFIX) if not n.endswith(".zst.enc")]
+        for n in legacy:
+            try:
+                az("DELETE", n)
+            except Exception:
+                pass
+        enc_blobs = sorted((n for n in list_prefix(PREFIX) if n.endswith(".zst.enc")), reverse=True)
         pruned = 0
-        for x in cc.list_blobs(name_starts_with="config/pve-config-"):
-            if x.last_modified and x.last_modified < cutoff:
-                cc.delete_blob(x.name)
+        for n in enc_blobs[KEYS_KEEP:]:
+            try:
+                az("DELETE", n)
                 pruned += 1
-        print("uploaded %s (%d bytes), %d guests, %d nodes, pruned %d"
-              % (blob, size, guests, len(b["nodes"]), pruned))
-        post("**PVE config archived** %s — %d guests, %d nodes, %.1f KiB, pruned %d old"
-             % (blob, guests, len(b["nodes"]), size / 1024, pruned))
+            except Exception:
+                pass
+        print("uploaded %s (%d bytes raw -> %d bytes encrypted, %d guests, %d nodes), "
+              "purged %d legacy plaintext, pruned %d old"
+              % (blob, size, len(enc), guests, len(b["nodes"]), len(legacy), pruned))
+        post("**PVE config archived** %s — %d guests, %d nodes, %.1f KiB encrypted, "
+             "purged %d legacy plaintext" % (blob, guests, len(b["nodes"]), len(enc) / 1024, len(legacy)))
     return 0
 
 

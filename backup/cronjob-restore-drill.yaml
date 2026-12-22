@@ -1,0 +1,49 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: restore-drill
+  namespace: backup
+spec:
+  # monthly, 1st at 08:00 — after pve-config-archive (06:00) and backup-audit (Mon 07:30)
+  schedule: "0 8 1 * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 3600
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: drill
+              # postgres:19-alpine gives pg_restore; python3/zstd/openssl added at start
+              image: postgres:19-alpine
+              command: ["/bin/sh", "-c"]
+              args:
+                - |
+                  set -e
+                  apk add --no-cache python3 zstd openssl >/dev/null 2>&1
+                  exec python3 /scripts/restore-drill.py "$@"
+                - --
+              volumeMounts:
+                - name: scripts
+                  mountPath: /scripts
+                  readOnly: true
+                - name: credentials
+                  mountPath: /secrets
+                  readOnly: true
+                - name: state
+                  mountPath: /state
+          volumes:
+            - name: scripts
+              configMap:
+                name: backup-scripts
+            - name: credentials
+              secret:
+                secretName: backup-credentials
+                defaultMode: 0400
+            - name: state
+              persistentVolumeClaim:
+                claimName: backup-state

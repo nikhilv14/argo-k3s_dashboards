@@ -438,6 +438,7 @@ data:
             expected = ["db/pg/" + d for d in ("tandoor", "hydra", "kratos", "grafana", "openwebui",
                                                "donetick", "seerr")]
             expected += ["db/sqlite/" + h for h in ("ct104", "ct111", "heimdall-lan")]
+            expected += ["db/files/openwebui"]
             missing = [s for s in expected if s not in srcs]
             stale = []
             for s in expected:
@@ -450,6 +451,20 @@ data:
             over = [s for s in expected if len(srcs.get(s, [])) > 2]
             chk("db retention", not over,
                 "%d source(s) over 2 copies: %s" % (len(over), ", ".join(over) or "-"), warn=True)
+            # --- monthly restore drill: state written by the restore-drill CronJob to the same PVC
+            sp = "/state/restore-drill.json"
+            if os.path.exists(sp):
+                st = json.load(open(sp))
+                last = st.get("last") or {}
+                age = None
+                if last.get("at"):
+                    age = (NOW - datetime.datetime.fromisoformat(last["at"])).total_seconds() / 86400
+                chk("restore drill", bool(last.get("ok")) and age is not None and age < 40,
+                    "last %s, %d pass / %d fail, %s"
+                    % ("PASS" if last.get("ok") else "FAIL", last.get("passed", 0), last.get("failed", 0),
+                       "never" if age is None else "%.1f days ago" % age))
+            else:
+                chk("restore drill", False, "no drill state on backup-state PVC yet")
             # duplicates should be gone
             for pre in ("k3s_pool/", "zfs/"):
                 left = az_list("nas-backup", pre)
@@ -501,6 +516,317 @@ data:
 
     if __name__ == "__main__":
         main()
+  db-backup.py: |
+    #!/usr/bin/env python3
+    """Nightly database backups: pg-shared + the sqlite-only apps.
+
+    Postgres (pg-shared, namespace pg): one `pg_dump -Fc` per application database, taken over the
+    network as the owning role (no superuser, no kubectl exec). Runs from the postgres:19-alpine job
+    image so the client major matches the server.
+
+    SQLite (apps with no Postgres backend):
+      ct104             media stack (prowlarr, radarr, sonarr, jellyfin, sabnzbd, maintainerr, aurral)
+      ct111             heimdall (the CT111 docker instance)
+      heimdall-lan      the k8s heimdall on the truenas-iscsi PVC (read through the Kubernetes exec API)
+    Each file is copied with sqlite3's online backup API inside the app's own host — the app keeps
+    running and the snapshot is consistent even with a hot journal or WAL.
+
+    App files not held in Postgres:
+      openwebui         /app/backend/data/{uploads,vector_db} from the open-webui pod (tar via exec)
+
+    Every payload is encrypted with the same ABK1 format as the photos/docs/configs archive (zstd +
+    AES-256-CTR + sha256 header), uploaded to Hot tier, read back and compared before any older copy
+    is pruned (keep 2 per source). A plaintext copy stays in the HDD-pool staging folder.
+
+    NOTE: encrypt()/decrypt() must stay byte-identical with immich-azure-sync.py — one key, one format.
+    """
+    import base64, datetime, hashlib, hmac, io, os, subprocess, sys, tarfile, tempfile
+    import urllib.error, urllib.parse, urllib.request
+    import xml.etree.ElementTree as ET
+
+    ACCT = "nasxeon"
+    CONTAINER = "nas-backup"
+    VER = "2021-12-02"
+    PREFIX = "db/"
+    LOCAL_ROOT = "/staging/configs/db"
+    KEEP_AZURE = 2
+    KEEP_LOCAL = 2
+
+    PG_HOST = "pg-shared.pg.svc.cluster.local"
+    PG_DBS = ["tandoor", "hydra", "kratos", "grafana", "openwebui", "donetick", "seerr"]
+
+    SECRETS = "/dbsecrets"
+    SSH_KEY = SECRETS + "/ssh-key"
+
+    # ssh targets: name -> (host, user, sqlite paths) — sqlite3 .backup runs on the host as root
+    SQLITE_HOSTS = {
+        "ct104": ("192.168.12.142", "nikhil", [
+            "/opt/appdata/prowlarr/prowlarr.db",
+            "/opt/appdata/radarr/radarr.db",
+            "/opt/appdata/sonarr/sonarr.db",
+            "/opt/appdata/jellyfin/data/jellyfin.db",
+            "/opt/appdata/sabnzbd/admin/history1.db",
+            "/opt/appdata/maintainerr/maintainerr.sqlite",
+            "/opt/appdata/aurral/aurral.db",
+        ]),
+        "ct111": ("192.168.12.173", "nikhil", [
+            "/opt/ory/heimdall/config/www/app.sqlite",
+        ]),
+    }
+
+    AZKEY = base64.b64decode(open("/secrets/azure-account-key").read().strip())
+    ENCKEY_HEX = open("/secrets/azure-backup-key").read().strip()
+    MAGIC = b"ABK1"
+    STAMP = datetime.datetime.now().strftime("%Y%m%d-%H%M")
+
+
+    def log(msg):
+        print("%s %s" % (datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), msg), flush=True)
+
+
+    # ---------- Azure (SharedKey) ----------
+    def az(verb, path="", query="", data=None, ctype="", timeout=300, tier=None):
+        now = datetime.datetime.now(datetime.timezone.utc).strftime("%a, %d %b %Y %H:%M:%S GMT")
+        h = {"x-ms-date": now, "x-ms-version": VER}
+        if data is not None:
+            ctype = ctype or "application/octet-stream"
+            h["x-ms-blob-type"] = "BlockBlob"
+            if tier:
+                h["x-ms-access-tier"] = tier
+            h["Content-Type"] = ctype
+            h["Content-Length"] = str(len(data))
+        ch = "".join("%s:%s\n" % (k.lower(), h[k]) for k in sorted(h) if k.lower().startswith("x-ms-"))
+        enc = urllib.parse.quote(path or "", safe="/")
+        cr = "/%s/%s/%s" % (ACCT, CONTAINER, enc)
+        for kv in sorted([q for q in query.split("&") if q]):
+            k, v = (kv.split("=", 1) + [""])[:2]
+            cr += "\n%s:%s" % (k, urllib.parse.unquote(v))
+        parts = [verb, "", "", h.get("Content-Length", ""), "", ctype, "", "", "", "", "", ""]
+        sts = "\n".join(parts) + "\n" + ch + cr
+        sig = base64.b64encode(hmac.new(AZKEY, sts.encode(), hashlib.sha256).digest()).decode()
+        h["Authorization"] = "SharedKey %s:%s" % (ACCT, sig)
+        url = "https://%s.blob.core.windows.net/%s/%s" % (ACCT, CONTAINER, enc)
+        if query:
+            url += "?" + query
+        return urllib.request.urlopen(urllib.request.Request(url, data=data, headers=h, method=verb),
+                                      timeout=timeout)
+
+
+    def list_prefix(prefix):
+        out, marker = [], ""
+        while True:
+            q = "restype=container&comp=list&prefix=%s&maxresults=1000" % urllib.parse.quote(prefix)
+            if marker:
+                q += "&marker=" + urllib.parse.quote(marker)
+            root = ET.fromstring(az("GET", "", q).read())
+            for bl in root.iter("Blob"):
+                n, s, lm = bl.findtext("Name"), bl.findtext("Properties/Content-Length"), \
+                    bl.findtext("Properties/Last-Modified")
+                if n:
+                    out.append((n, int(s or 0), lm))
+            m = root.findtext("NextMarker")
+            if not m:
+                break
+            marker = m
+        return out
+
+
+    # ---------- ABK1 (identical to immich-azure-sync.py) ----------
+    def encrypt(data, compress_level=0):
+        payload = data
+        if compress_level:
+            payload = subprocess.run(["zstd", "-q", "-c", "-%d" % compress_level, "-"],
+                                     input=payload, capture_output=True, check=True).stdout
+        iv = os.urandom(16)
+        ct = subprocess.run(["openssl", "enc", "-aes-256-ctr", "-K", ENCKEY_HEX,
+                             "-iv", iv.hex(), "-nosalt"], input=payload,
+                            capture_output=True, check=True).stdout
+        return MAGIC + iv + hashlib.sha256(data).digest() + ct
+
+
+    def decrypt(blob_bytes):
+        if blob_bytes[:4] != MAGIC:
+            raise ValueError("not an ABK1 object")
+        iv, want, ct = blob_bytes[4:20], blob_bytes[20:52], blob_bytes[52:]
+        payload = subprocess.run(["openssl", "enc", "-d", "-aes-256-ctr", "-K", ENCKEY_HEX,
+                                  "-iv", iv.hex(), "-nosalt"], input=ct,
+                                 capture_output=True, check=True).stdout
+        if hashlib.sha256(payload).digest() == want:
+            return payload, False
+        plain = subprocess.run(["zstd", "-d", "-q", "-c", "-"], input=payload,
+                               capture_output=True, check=True).stdout
+        if hashlib.sha256(plain).digest() != want:
+            raise ValueError("sha256 mismatch after decompression")
+        return plain, True
+
+
+    # ---------- sources ----------
+    def pg_dump(db):
+        env = dict(os.environ, PGPASSWORD=os.environ[db.upper() + "_PASSWORD"])
+        p = subprocess.run(["pg_dump", "-Fc", "-h", PG_HOST, "-p", "5432", "-U", db, "-d", db],
+                           env=env, capture_output=True)
+        if p.returncode != 0:
+            raise RuntimeError("pg_dump %s failed: %s" % (db, p.stderr.decode()[:300]))
+        return p.stdout
+
+
+    REMOTE_SCRIPT = r'''import sqlite3, sys, tarfile, tempfile, os
+    paths = __PATHS__
+    out = sys.stdout.buffer
+    tf = tarfile.open(fileobj=out, mode="w|")
+    for p in paths:
+        if not os.path.exists(p):
+            sys.stderr.write("missing %s\n" % p)
+            continue
+        fd, tmp = tempfile.mkstemp(suffix=".db", dir="/tmp"); os.close(fd)
+        src = sqlite3.connect(p, timeout=20)
+        dst = sqlite3.connect(tmp)
+        src.backup(dst); dst.close(); src.close()
+        tf.add(tmp, arcname=p.lstrip("/"))
+        os.unlink(tmp)
+    tf.close()
+    '''
+
+
+    def tar_from_host(name):
+        host, user, paths = SQLITE_HOSTS[name]
+        p = subprocess.run(
+            ["ssh", "-i", SSH_KEY, "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no",
+             "-o", "UserKnownHostsFile=/dev/null", "-o", "ConnectTimeout=15",
+             "%s@%s" % (user, host), "sudo -n python3 -"],
+            input=REMOTE_SCRIPT.replace("__PATHS__", repr(paths)).encode(), capture_output=True)
+        if p.returncode != 0:
+            raise RuntimeError("ssh %s failed: %s" % (host, p.stderr.decode()[-300:]))
+        if len(p.stdout) < 512:
+            raise RuntimeError("ssh %s returned %d bytes" % (host, len(p.stdout)))
+        if p.stderr:
+            log("  %s stderr: %s" % (name, p.stderr.decode().strip().replace("\n", "; ")[:200]))
+        return p.stdout
+
+
+    def heimdall_lan_tar():
+        sa = "/var/run/secrets/kubernetes.io/serviceaccount"
+        base = ["kubectl", "--server=https://kubernetes.default.svc",
+                "--token=" + open(sa + "/token").read().strip(),
+                "--certificate-authority=" + sa + "/ca.crt", "-n", "admin-dash"]
+        gp = subprocess.run(base + ["get", "pods", "-l", "app=heimdall-lan", "-o",
+                                    "jsonpath={.items[0].metadata.name}"], capture_output=True)
+        if gp.returncode != 0 or not gp.stdout.strip():
+            raise RuntimeError("heimdall-lan pod lookup failed: %s" % gp.stderr.decode()[-200:])
+        pod = gp.stdout.decode().strip()
+        p = subprocess.run(base + ["exec", pod, "-c", "heimdall", "--", "sh", "-c",
+                                   "base64 -w0 /config/www/app.sqlite"], capture_output=True)
+        if p.returncode != 0:
+            raise RuntimeError("kubectl exec failed: %s" % p.stderr.decode()[-300:])
+        raw = base64.b64decode(p.stdout.strip())
+        if not raw.startswith(b"SQLite format 3"):
+            raise RuntimeError("heimdall-lan app.sqlite: unexpected header %r" % raw[:16])
+        buf = io.BytesIO()
+        tf = tarfile.open(fileobj=buf, mode="w")
+        ti = tarfile.TarInfo("config/www/app.sqlite")
+        ti.size = len(raw)
+        ti.mtime = int(datetime.datetime.now().timestamp())
+        tf.addfile(ti, io.BytesIO(raw))
+        tf.close()
+        return buf.getvalue()
+
+
+    # ---------- ship one source ----------
+    def ship(src, ext, payload):
+        """Encrypt, upload Hot, verify round trip, keep 2 in azure + 2 plaintext local copies."""
+        prefix = PREFIX + src + "/"
+        name = "%s-%s.%s" % (src.split("/")[-1], STAMP, ext)
+        blob = prefix + name + ".zst.enc"
+
+        enc = encrypt(payload, compress_level=3)
+        az("PUT", blob, data=enc, tier="Hot")
+        back = az("GET", blob).read()
+        plain, decompressed = decrypt(back)
+        if hashlib.sha256(plain).hexdigest() != hashlib.sha256(payload).hexdigest():
+            raise RuntimeError("round-trip mismatch for %s — NOT pruning older copies" % src)
+        log("  %-24s %8.1f KiB raw -> %7.1f KiB enc, verified%s"
+            % (src, len(payload) / 1024.0, len(enc) / 1024.0, " (zstd)" if decompressed else ""))
+
+        # local plaintext copy for a quick restore
+        ldir = os.path.join(LOCAL_ROOT, src)
+        os.makedirs(ldir, exist_ok=True)
+        tmp = os.path.join(ldir, name + ".tmp")
+        with open(tmp, "wb") as fh:
+            fh.write(payload)
+        os.replace(tmp, os.path.join(ldir, name))
+        local = sorted(f for f in os.listdir(ldir) if not f.endswith(".tmp"))
+        for old in local[:-KEEP_LOCAL]:
+            os.remove(os.path.join(ldir, old))
+
+        # retention in azure, only after the new blob is proven
+        blobs = sorted((b[0] for b in list_prefix(prefix)), reverse=True)
+        for old in blobs[KEEP_AZURE:]:
+            try:
+                az("DELETE", old)
+            except urllib.error.HTTPError as e:
+                log("  prune %s failed: %s" % (old, e.code))
+        return blob
+
+
+    def openwebui_files_tar():
+        """User uploads + vector store live on the open-webui PVC, not in Postgres."""
+        sa = "/var/run/secrets/kubernetes.io/serviceaccount"
+        base = ["kubectl", "--server=https://kubernetes.default.svc",
+                "--token=" + open(sa + "/token").read().strip(),
+                "--certificate-authority=" + sa + "/ca.crt", "-n", "llm"]
+        gp = subprocess.run(base + ["get", "pods", "-l", "app=open-webui", "-o",
+                                    "jsonpath={.items[0].metadata.name}"], capture_output=True)
+        if gp.returncode != 0 or not gp.stdout.strip():
+            raise RuntimeError("open-webui pod lookup failed: %s" % gp.stderr.decode()[-200:])
+        pod = gp.stdout.decode().strip()
+        p = subprocess.run(base + ["exec", pod, "-c", "open-webui", "--", "sh", "-c",
+                                   "cd /app/backend/data && tar czf - uploads vector_db | base64 -w0"],
+                           capture_output=True)
+        if p.returncode != 0:
+            raise RuntimeError("kubectl exec failed: %s" % p.stderr.decode()[-300:])
+        raw = base64.b64decode(p.stdout.strip())
+        names = tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz").getnames()
+        if not names:
+            raise RuntimeError("open-webui tar is empty")
+        return raw
+
+
+    def main():
+        failed = []
+        log("== postgres (pg-shared)")
+        for db in PG_DBS:
+            try:
+                ship("pg/" + db, "dump", pg_dump(db))
+            except Exception as e:
+                log("FAIL pg/%s: %s" % (db, e))
+                failed.append("pg/" + db)
+
+        log("== sqlite")
+        targets = [(n, tar_from_host) for n in SQLITE_HOSTS]
+        targets.append(("heimdall-lan", lambda name: heimdall_lan_tar()))
+        for name, fn in targets:
+            try:
+                ship("sqlite/" + name, "tar", fn(name))
+            except Exception as e:
+                log("FAIL sqlite/%s: %s" % (name, e))
+                failed.append("sqlite/" + name)
+
+        log("== app files")
+        try:
+            ship("files/openwebui", "tar.gz", openwebui_files_tar())
+        except Exception as e:
+            log("FAIL files/openwebui: %s" % (e,))
+            failed.append("files/openwebui")
+
+        if failed:
+            log("FAILED sources: %s" % ", ".join(failed))
+            return 1
+        log("all %d sources backed up and verified" % (len(PG_DBS) + len(targets) + 1))
+        return 0
+
+
+    if __name__ == "__main__":
+        sys.exit(main())
   etcd-archive.py: |
     #!/usr/bin/env python3
     """Ship the newest k3s etcd snapshot per control-plane node to Azure Archive.
@@ -511,9 +837,10 @@ data:
     No SSH, no node credentials.
 
       /collected/*            snapshots collected from the two VM control planes
-      keeps 7 per node in Azure, Archive tier
+      keeps 7 per node in Azure, Archive tier, encrypted with the shared ABK1 format
+      (a k3s etcd snapshot holds every cluster Secret: CA keys, tokens, SealedSecrets key)
     """
-    import base64, datetime, hashlib, hmac, json, os, re, ssl, sys
+    import base64, datetime, hashlib, hmac, json, os, re, ssl, subprocess, sys
     import urllib.error, urllib.parse, urllib.request
     import xml.etree.ElementTree as ET
 
@@ -526,14 +853,45 @@ data:
     WH = open("/secrets/discord-webhook").read().strip()
     AZKEY = open("/secrets/azure-account-key").read().strip()
     KEY = base64.b64decode(AZKEY)
+    ENCKEY_HEX = open("/secrets/azure-backup-key").read().strip()
+    MAGIC = b"ABK1"
 
 
-    def blob_request(verb, path, query="", data=None, tier=None):
+    # ---------- ABK1 (identical to db-backup.py / immich-azure-sync.py) ----------
+    def encrypt(data, compress_level=3):
+        payload = subprocess.run(["zstd", "-q", "-c", "-%d" % compress_level, "-"],
+                                 input=data, capture_output=True, check=True).stdout
+        iv = os.urandom(16)
+        ct = subprocess.run(["openssl", "enc", "-aes-256-ctr", "-K", ENCKEY_HEX,
+                             "-iv", iv.hex(), "-nosalt"], input=payload,
+                            capture_output=True, check=True).stdout
+        return MAGIC + iv + hashlib.sha256(data).digest() + ct
+
+
+    def decrypt(blob_bytes):
+        if blob_bytes[:4] != MAGIC:
+            raise ValueError("not an ABK1 object")
+        iv, want, ct = blob_bytes[4:20], blob_bytes[20:52], blob_bytes[52:]
+        payload = subprocess.run(["openssl", "enc", "-d", "-aes-256-ctr", "-K", ENCKEY_HEX,
+                                  "-iv", iv.hex(), "-nosalt"], input=ct,
+                                 capture_output=True, check=True).stdout
+        if hashlib.sha256(payload).digest() == want:
+            return payload
+        plain = subprocess.run(["zstd", "-d", "-q", "-c", "-"], input=payload,
+                               capture_output=True, check=True).stdout
+        if hashlib.sha256(plain).digest() != want:
+            raise ValueError("sha256 mismatch after decompression")
+        return plain
+
+
+    def blob_request(verb, path, query="", data=None, tier=None, headers=None):
         """Signed SharedKey request. Two things bite here and both give a bare 403:
         every x-ms-* header must appear in the canonical headers (sorted, lowercased), and
         Content-Length/Content-Type must sit in slots 4 and 6 of the string-to-sign."""
         now = datetime.datetime.now(datetime.timezone.utc).strftime("%a, %d %b %Y %H:%M:%S GMT")
         h = {"x-ms-date": now, "x-ms-version": VER}
+        for k, v in (headers or {}).items():
+            h[k] = v
         ctype = ""
         if tier:
             h["x-ms-access-tier"] = tier
@@ -542,6 +900,8 @@ data:
             h["x-ms-blob-type"] = "BlockBlob"
             h["Content-Type"] = ctype
             h["Content-Length"] = str(len(data))
+        elif verb == "PUT":
+            h["Content-Length"] = "0"
         ch = "".join("%s:%s\n" % (k.lower(), h[k]) for k in sorted(h) if k.lower().startswith("x-ms-"))
         enc = urllib.parse.quote(path or "", safe="/")
         cr = "/%s/%s/%s" % (ACCT, CONTAINER, enc)
@@ -616,6 +976,7 @@ data:
             return 1
 
         existing = dict(list_prefix(PREFIX))
+
         uploaded, present, failed = [], [], []
         for node, path in sorted(files.items()):
             blob = PREFIX + os.path.basename(path)
@@ -625,8 +986,16 @@ data:
                 continue
             try:
                 with open(path, "rb") as fh:
-                    blob_request("PUT", blob, data=fh.read(), tier="Archive")
-                print("uploaded %s (%d MiB)" % (blob, size // 2**20))
+                    raw = fh.read()
+                enc = encrypt(raw)
+                # Hot first so the read-back proof is possible, then move to Archive
+                blob_request("PUT", blob, data=enc, tier="Hot")
+                back = decrypt(blob_request("GET", blob).read())
+                if hashlib.sha256(back).digest() != hashlib.sha256(raw).digest():
+                    raise RuntimeError("round-trip mismatch after upload")
+                blob_request("PUT", blob, query="comp=tier", tier="Archive")
+                print("uploaded %s (%d MiB raw -> %d MiB encrypted, verified)"
+                      % (blob, size // 2**20, len(enc) // 2**20))
                 uploaded.append("%s (%d MiB)" % (node, size // 2**20))
             except urllib.error.HTTPError as e:
                 detail = "%s %s" % (e.code, e.read().decode()[:140])
@@ -657,7 +1026,7 @@ data:
             post("**etcd archive PARTIAL** %d uploaded, %d already archived, %d failed — %s"
                  % (len(uploaded), len(present), len(failed), "; ".join(failed)[:600]))
             return 1
-        post("**etcd archive OK** %d uploaded, %d already archived (%s), pruned %d old blob(s)"
+        post("**etcd archive OK** %d uploaded (ABK1 encrypted), %d already archived (%s), pruned %d old blob(s)"
              % (len(uploaded), len(present), ", ".join(uploaded or present)[:400], pruned))
         return 0
 
@@ -1344,18 +1713,28 @@ data:
     backup jobs, users/ACLs, per-node network/DNS/time, and every guest's config — everything
     needed to rebuild the guests onto a fresh host.
 
+    The bundle is encrypted with the shared ABK1 format (zstd + AES-256-CTR + sha256 header) and
+    landed in Azure Cold tier only after a Hot-tier read-back proves the round trip: the payload
+    carries API tokens and cluster secrets and must never sit plaintext in the container.
+
     Migrated from the Hermes job that ran on dev-env .118. Credentials now come from the sealed
     secret mounted at /secrets instead of files in a home directory, and the storage key no longer
     has to be read out of TrueNAS middleware first.
     """
-    import datetime, json, os, ssl, sys, tarfile, tempfile, urllib.error, urllib.parse, urllib.request
-    from azure.storage.blob import BlobServiceClient, StandardBlobTier
+    import base64, datetime, hashlib, hmac, json, os, ssl, subprocess, sys, tarfile, tempfile
+    import urllib.error, urllib.parse, urllib.request
+    import xml.etree.ElementTree as ET
 
     PVE = "https://192.168.12.130:8006/api2/json"
     ACCT = "nasxeon"
     CONTAINER = "nas-backup"
+    PREFIX = "config/pve-config-"
+    KEYS_KEEP = 14
+    VER = "2021-12-02"
     WH = open("/secrets/discord-webhook").read().strip()
-    AZKEY = open("/secrets/azure-account-key").read().strip()
+    AZKEY = base64.b64decode(open("/secrets/azure-account-key").read().strip())
+    ENCKEY_HEX = open("/secrets/azure-backup-key").read().strip()
+    MAGIC = b"ABK1"
     DRY = "--dry-run" in sys.argv
 
     CTX = ssl.create_default_context(); CTX.check_hostname = False; CTX.verify_mode = ssl.CERT_NONE
@@ -1393,6 +1772,86 @@ data:
                                         "User-Agent": "HermesPveCfg/2.0"}), timeout=30)
         except Exception as e:
             print("discord post failed:", e)
+
+
+    # ---------- Azure (SharedKey) ----------
+    def az(verb, path="", query="", data=None, tier=None, timeout=300):
+        now = datetime.datetime.now(datetime.timezone.utc).strftime("%a, %d %b %Y %H:%M:%S GMT")
+        h = {"x-ms-date": now, "x-ms-version": VER}
+        ctype = ""
+        if data is not None:
+            ctype = "application/octet-stream"
+            h["x-ms-blob-type"] = "BlockBlob"
+            h["Content-Type"] = ctype
+            h["Content-Length"] = str(len(data))
+            if tier:
+                h["x-ms-access-tier"] = tier
+        elif verb == "PUT":
+            h["Content-Length"] = "0"
+            if tier:
+                h["x-ms-access-tier"] = tier
+        ch = "".join("%s:%s\n" % (k.lower(), h[k]) for k in sorted(h) if k.lower().startswith("x-ms-"))
+        enc = urllib.parse.quote(path or "", safe="/")
+        cr = "/%s/%s/%s" % (ACCT, CONTAINER, enc)
+        for kv in sorted([q for q in query.split("&") if q]):
+            k, v = (kv.split("=", 1) + [""])[:2]
+            cr += "\n%s:%s" % (k, urllib.parse.unquote(v))
+        parts = [verb, "", "", h.get("Content-Length", ""), "", ctype, "", "", "", "", "", ""]
+        sts = "\n".join(parts) + "\n" + ch + cr
+        sig = base64.b64encode(hmac.new(AZKEY, sts.encode(), hashlib.sha256).digest()).decode()
+        h["Authorization"] = "SharedKey %s:%s" % (ACCT, sig)
+        url = "https://%s.blob.core.windows.net/%s/%s" % (ACCT, CONTAINER, enc)
+        if query:
+            url += "?" + query
+        return urllib.request.urlopen(urllib.request.Request(url, data=data, headers=h, method=verb),
+                                      timeout=timeout)
+
+
+    def list_prefix(prefix):
+        out, marker = [], ""
+        while True:
+            q = "restype=container&comp=list&prefix=%s&maxresults=1000" % urllib.parse.quote(prefix)
+            if marker:
+                q += "&marker=" + urllib.parse.quote(marker)
+            root = ET.fromstring(az("GET", "", q).read())
+            for bl in root.iter("Blob"):
+                n = bl.findtext("Name")
+                if n:
+                    out.append(n)
+            m = root.findtext("NextMarker")
+            if not m:
+                break
+            marker = m
+        return out
+
+
+    # ---------- ABK1 (identical to db-backup.py / immich-azure-sync.py) ----------
+    def encrypt(data, compress_level=0):
+        payload = data
+        if compress_level:
+            payload = subprocess.run(["zstd", "-q", "-c", "-%d" % compress_level, "-"],
+                                     input=payload, capture_output=True, check=True).stdout
+        iv = os.urandom(16)
+        ct = subprocess.run(["openssl", "enc", "-aes-256-ctr", "-K", ENCKEY_HEX,
+                             "-iv", iv.hex(), "-nosalt"], input=payload,
+                            capture_output=True, check=True).stdout
+        return MAGIC + iv + hashlib.sha256(data).digest() + ct
+
+
+    def decrypt(blob_bytes):
+        if blob_bytes[:4] != MAGIC:
+            raise ValueError("not an ABK1 object")
+        iv, want, ct = blob_bytes[4:20], blob_bytes[20:52], blob_bytes[52:]
+        payload = subprocess.run(["openssl", "enc", "-d", "-aes-256-ctr", "-K", ENCKEY_HEX,
+                                  "-iv", iv.hex(), "-nosalt"], input=ct,
+                                 capture_output=True, check=True).stdout
+        if hashlib.sha256(payload).digest() == want:
+            return payload
+        plain = subprocess.run(["zstd", "-d", "-q", "-c", "-"], input=payload,
+                               capture_output=True, check=True).stdout
+        if hashlib.sha256(plain).digest() != want:
+            raise ValueError("sha256 mismatch after decompression")
+        return plain
 
 
     def collect():
@@ -1443,25 +1902,403 @@ data:
                 print("sample:", list(b["guests"])[:5])
                 return 0
 
-            cc = BlobServiceClient(account_url="https://%s.blob.core.windows.net" % ACCT,
-                                   credential=AZKEY).get_container_client(CONTAINER)
-            blob = "config/pve-config-%s.tar.gz" % stamp
-            with open(tar_path, "rb") as fh:
-                cc.get_blob_client(blob).upload_blob(fh, overwrite=True,
-                                                     standard_blob_tier=StandardBlobTier.COLD,
-                                                     max_concurrency=1)
+            raw = open(tar_path, "rb").read()
+            if raw[257:262] != b"ustar":
+                raise SystemExit("bundle is not a tar (%r)" % raw[257:262])
+            enc = encrypt(raw, compress_level=3)
+            blob = "%s%s.tar.gz.zst.enc" % (PREFIX, stamp)
+            # Hot first so the read-back proof is possible, then Cold tier
+            az("PUT", blob, data=enc, tier="Hot")
+            back = decrypt(az("GET", blob).read())
+            if hashlib.sha256(back).digest() != hashlib.sha256(raw).digest():
+                raise SystemExit("round-trip mismatch — aborting before prune")
+            az("PUT", blob, query="comp=tier", tier="Cold")
 
-            cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=400)
+            # one-time cleanup of legacy plaintext bundles; keep the 14 newest encrypted copies
+            legacy = [n for n in list_prefix(PREFIX) if not n.endswith(".zst.enc")]
+            for n in legacy:
+                try:
+                    az("DELETE", n)
+                except Exception:
+                    pass
+            enc_blobs = sorted((n for n in list_prefix(PREFIX) if n.endswith(".zst.enc")), reverse=True)
             pruned = 0
-            for x in cc.list_blobs(name_starts_with="config/pve-config-"):
-                if x.last_modified and x.last_modified < cutoff:
-                    cc.delete_blob(x.name)
+            for n in enc_blobs[KEYS_KEEP:]:
+                try:
+                    az("DELETE", n)
                     pruned += 1
-            print("uploaded %s (%d bytes), %d guests, %d nodes, pruned %d"
-                  % (blob, size, guests, len(b["nodes"]), pruned))
-            post("**PVE config archived** %s — %d guests, %d nodes, %.1f KiB, pruned %d old"
-                 % (blob, guests, len(b["nodes"]), size / 1024, pruned))
+                except Exception:
+                    pass
+            print("uploaded %s (%d bytes raw -> %d bytes encrypted, %d guests, %d nodes), "
+                  "purged %d legacy plaintext, pruned %d old"
+                  % (blob, size, len(enc), guests, len(b["nodes"]), len(legacy), pruned))
+            post("**PVE config archived** %s — %d guests, %d nodes, %.1f KiB encrypted, "
+                 "purged %d legacy plaintext" % (blob, guests, len(b["nodes"]), len(enc) / 1024, len(legacy)))
         return 0
+
+
+    if __name__ == "__main__":
+        sys.exit(main())
+  restore-drill.py: |
+    #!/usr/bin/env python3
+    """Monthly restore drill — proves the encrypted Azure archive can actually be read back.
+
+    Two things this job is the only place to prove:
+
+      1. Hot-tier chains (db dumps, app files, etcd snapshots, configs, immich-db): download the
+         newest object of each source from Azure, decrypt it with the ABK1 key from the sealed
+         secret, verify the sha256 header, then validate the payload itself:
+           pg dump      starts with PGDMP and `pg_restore --list` reads its TOC
+           sqlite tar   member is a SQLite 3 database and `PRAGMA quick_check` says ok
+           app files    tar.gz with uploads/ and vector_db/
+           etcd         ABK1 + sha256, >= 1 MiB, snapshot payload intact
+           pve/truenas/openwrt configs  ABK1 + sha256 and the tar/tar.gz listing is readable
+      2. Archive-tier chains (immich-photos/, docs/): rehydrating a whole library monthly is not
+         affordable, so each run downloads and verifies the blob rehydrated *last* run (proof that
+         the key matches the archived data), restores its Archive tier, and initiates rehydration
+         (High priority) of one small random photo and one doc for next month.
+
+    State lives on the backup-state PVC (/state/restore-drill.json): the pending rehydrations and
+    the outcome of the last drill (the backup-audit reads it to fail if the drill stops running).
+    """
+    import base64, datetime, hashlib, hmac, io, json, os, random, re, sqlite3, subprocess, sys
+    import tarfile, tempfile, urllib.error, urllib.parse, urllib.request
+    import xml.etree.ElementTree as ET
+
+    ACCT = "nasxeon"
+    CONTAINER = "nas-backup"
+    VER = "2021-12-02"
+    STATE = "/state/restore-drill.json"
+    WH = open("/secrets/discord-webhook").read().strip()
+    AZKEY = base64.b64decode(open("/secrets/azure-account-key").read().strip())
+    ENCKEY_HEX = open("/secrets/azure-backup-key").read().strip()
+    MAGIC = b"ABK1"
+    NOW = datetime.datetime.now(datetime.timezone.utc)
+    MAX_DRILL_BYTES = 8 * 1024 * 1024
+    results = []
+
+    PG_DBS = ["tandoor", "hydra", "kratos", "grafana", "openwebui", "donetick", "seerr"]
+    SQLITE_HOSTS = ["ct104", "ct111", "heimdall-lan"]
+    OPENWRT_HOSTS = ["owrt-main", "owrt-familyroom", "owrt-bedroom", "owrt-officeroom"]
+
+
+    def log(msg):
+        print("%s %s" % (datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), msg), flush=True)
+
+
+    def chk(name, ok, detail):
+        results.append((ok, name, detail))
+        log("%s %-28s %s" % ("PASS" if ok else "FAIL", name, detail))
+
+
+    # ---------- Azure (SharedKey) ----------
+    def az(verb, path="", query="", data=None, extra=None, timeout=300):
+        now = datetime.datetime.now(datetime.timezone.utc).strftime("%a, %d %b %Y %H:%M:%S GMT")
+        h = {"x-ms-date": now, "x-ms-version": VER}
+        for k, v in (extra or {}).items():
+            h[k] = v
+        ctype = ""
+        if data is not None:
+            ctype = "application/octet-stream"
+            h["x-ms-blob-type"] = "BlockBlob"
+            h["Content-Type"] = ctype
+            h["Content-Length"] = str(len(data))
+        elif verb in ("PUT", "POST"):
+            h["Content-Length"] = "0"
+        ch = "".join("%s:%s\n" % (k.lower(), h[k]) for k in sorted(h) if k.lower().startswith("x-ms-"))
+        enc = urllib.parse.quote(path or "", safe="/")
+        cr = "/%s/%s/%s" % (ACCT, CONTAINER, enc)
+        for kv in sorted([q for q in query.split("&") if q]):
+            k, v = (kv.split("=", 1) + [""])[:2]
+            cr += "\n%s:%s" % (k, urllib.parse.unquote(v))
+        parts = [verb, "", "", h.get("Content-Length", ""), "", ctype, "", "", "", "", "", ""]
+        sts = "\n".join(parts) + "\n" + ch + cr
+        sig = base64.b64encode(hmac.new(AZKEY, sts.encode(), hashlib.sha256).digest()).decode()
+        h["Authorization"] = "SharedKey %s:%s" % (ACCT, sig)
+        url = "https://%s.blob.core.windows.net/%s/%s" % (ACCT, CONTAINER, enc)
+        if query:
+            url += "?" + query
+        return urllib.request.urlopen(urllib.request.Request(url, data=data, headers=h, method=verb),
+                                      timeout=timeout)
+
+
+    def list_blobs(prefix):
+        """[{name,size,tier,archive_status,lm}] for every blob under prefix."""
+        out, marker = [], ""
+        while True:
+            q = "restype=container&comp=list&prefix=%s&maxresults=2000" % urllib.parse.quote(prefix)
+            if marker:
+                q += "&marker=" + urllib.parse.quote(marker)
+            root = ET.fromstring(az("GET", "", q).read())
+            for bl in root.iter("Blob"):
+                n = bl.findtext("Name")
+                if not n:
+                    continue
+                out.append({
+                    "name": n,
+                    "size": int(bl.findtext("Properties/Content-Length") or 0),
+                    "tier": bl.findtext("Properties/AccessTier") or "",
+                    "archive_status": bl.findtext("Properties/ArchiveStatus") or "",
+                    "lm": bl.findtext("Properties/Last-Modified") or "",
+                })
+            m = root.findtext("NextMarker")
+            if not m:
+                break
+            marker = m
+        return out
+
+
+    def newest_blob(prefix):
+        blobs = list_blobs(prefix)
+        if not blobs:
+            return None
+        return max(blobs, key=lambda b: (b["lm"], b["name"]))
+
+
+    def set_tier(blob, tier, priority=None):
+        extra = {"x-ms-access-tier": tier}
+        if priority:
+            extra["x-ms-rehydrate-priority"] = priority
+        az("PUT", blob, query="comp=tier", extra=extra)
+
+
+    # ---------- ABK1 ----------
+    def decrypt(blob_bytes):
+        if blob_bytes[:4] != MAGIC:
+            raise ValueError("not an ABK1 object (starts %r)" % blob_bytes[:8])
+        iv, want, ct = blob_bytes[4:20], blob_bytes[20:52], blob_bytes[52:]
+        payload = subprocess.run(["openssl", "enc", "-d", "-aes-256-ctr", "-K", ENCKEY_HEX,
+                                  "-iv", iv.hex(), "-nosalt"], input=ct,
+                                 capture_output=True, check=True).stdout
+        if hashlib.sha256(payload).digest() == want:
+            return payload
+        plain = subprocess.run(["zstd", "-d", "-q", "-c", "-"], input=payload,
+                               capture_output=True, check=True).stdout
+        if hashlib.sha256(plain).digest() != want:
+            raise ValueError("sha256 mismatch after decompression")
+        return plain
+
+
+    def fetch_plain(blob):
+        return decrypt(az("GET", blob).read())
+
+
+    # ---------- payload validators ----------
+    def check_pg_dump(payload):
+        if payload[:5] != b"PGDMP":
+            raise ValueError("not a pg_dump custom-format archive (starts %r)" % payload[:5])
+        with tempfile.NamedTemporaryFile(suffix=".dump", delete=False) as fh:
+            fh.write(payload)
+            path = fh.name
+        try:
+            p = subprocess.run(["pg_restore", "--list", path], capture_output=True)
+            if p.returncode != 0:
+                raise ValueError("pg_restore --list failed: %s" % p.stderr.decode()[-200:])
+            toc = [l for l in p.stdout.decode(errors="replace").splitlines() if l.strip()]
+            if len(toc) < 5:
+                raise ValueError("pg_restore TOC has only %d entries" % len(toc))
+            return "%d TOC entries" % len(toc)
+        finally:
+            os.unlink(path)
+
+
+    def check_sqlite_tar(payload, want_uploads=False):
+        tf = tarfile.open(fileobj=io.BytesIO(payload), mode="r:*")
+        members = [m for m in tf.getmembers() if m.isfile()]
+        if not members:
+            raise ValueError("tar has no files")
+        if want_uploads:
+            names = [m.name for m in members]
+            if not any(n.startswith("uploads") for n in names) or not any(n.startswith("vector_db") for n in names):
+                raise ValueError("tar lacks uploads/ or vector_db/ (has %s)" % names[:5])
+            return "%d file(s), %.1f MiB" % (len(members), len(payload) / 2**20)
+        dbm = [m for m in members if m.name.endswith(".db")]
+        if not dbm:
+            raise ValueError("tar has no .db member")
+        raw = tf.extractfile(dbm[0]).read()
+        if raw[:16] != b"SQLite format 3\x00":
+            raise ValueError("%s is not a SQLite database" % dbm[0].name)
+        with tempfile.NamedTemporaryFile(suffix=".sqlite", delete=False) as fh:
+            fh.write(raw)
+            path = fh.name
+        try:
+            con = sqlite3.connect(path)
+            try:
+                c = con.execute("PRAGMA quick_check").fetchone()[0]
+                nt = con.execute("SELECT count(*) FROM sqlite_master").fetchone()[0]
+                if c != "ok":
+                    raise ValueError("PRAGMA quick_check: %s" % c)
+                return "%d objects, quick_check ok" % nt
+            finally:
+                con.close()
+        finally:
+            os.unlink(path)
+
+
+    def check_targz_listing(payload, suffix=None):
+        tf = tarfile.open(fileobj=io.BytesIO(payload), mode="r:*")
+        names = tf.getnames()
+        if not names:
+            raise ValueError("archive is empty")
+        if suffix and not any(n.endswith(suffix) for n in names):
+            raise ValueError("no %s member in %s" % (suffix, names[:4]))
+        return "%d entries" % len(names)
+
+
+    # ---------- Hot-tier chain check ----------
+    def verify_chain(label, prefix, validator):
+        b = newest_blob(prefix)
+        if not b:
+            chk(label, False, "no blob under %s" % prefix)
+            return
+        try:
+            plain = fetch_plain(b["name"])
+            detail = validator(plain)
+            chk(label, True, "%s — %s" % (b["name"].split("/")[-1][:46], detail))
+        except Exception as e:
+            chk(label, False, "%s — %s" % (b["name"], str(e)[:140]))
+
+
+    def node_of(name):
+        m = re.search(r"(?:etcd-snapshot-|offline-|snapshot-)?([a-z0-9][a-z0-9.-]+?)-(?:1[6-9]\d{8,}|\d{10,})",
+                      os.path.basename(name))
+        return m.group(1) if m else "unknown"
+
+
+    def verify_etcd():
+        blobs = list_blobs("etcd/")
+        if not blobs:
+            chk("etcd snapshots", False, "no blobs under etcd/")
+            return
+        per_node = {}
+        for b in blobs:
+            n = node_of(b["name"])
+            if n not in per_node or (b["lm"], b["name"]) > (per_node[n]["lm"], per_node[n]["name"]):
+                per_node[n] = b
+        for node, b in sorted(per_node.items()):
+            try:
+                payload = fetch_plain(b["name"])
+                if len(payload) < 1024 * 1024:
+                    raise ValueError("snapshot only %d bytes" % len(payload))
+                chk("etcd %s" % node, True, "%s (%.1f MiB)" % (b["name"].split("/")[-1], len(payload) / 2**20))
+            except Exception as e:
+                chk("etcd %s" % node, False, "%s — %s" % (b["name"], str(e)[:140]))
+
+
+    ARCHIVE_LABELS = [("photos", "immich-photos/"), ("docs", "docs/")]
+
+
+    def archive_drill(state):
+        pending = state.setdefault("pending", {})
+        for label, prefix in ARCHIVE_LABELS:
+            pnd = pending.get(label)
+            if pnd:
+                try:
+                    blobs = {b["name"]: b for b in list_blobs(prefix)}
+                    b = blobs.get(pnd["blob"])
+                    if not b:
+                        chk("%s drill" % label, False, "pending blob %s vanished" % pnd["blob"])
+                        pending.pop(label, None)
+                        continue
+                    if b["tier"] in ("Hot", "Cool"):
+                        plain = fetch_plain(b["name"])
+                        if len(plain) < 1024:
+                            raise ValueError("decrypted payload only %d bytes" % len(plain))
+                        chk("%s restore drill" % label, True,
+                            "%s rehydrated, ABK1+sha256 ok, %d bytes" % (b["name"].split("/")[-1], len(plain)))
+                        set_tier(b["name"], "Archive")
+                        pending.pop(label, None)
+                        continue
+                    if b["archive_status"]:
+                        age_h = (datetime.datetime.now(datetime.timezone.utc) -
+                                 datetime.datetime.fromisoformat(pnd["at"])).total_seconds() / 3600
+                        chk("%s restore drill" % label, False,
+                            "%s still rehydrating after %.1fh (%s)" % (b["name"], age_h, b["archive_status"]))
+                        continue
+                    # the blob is back in Archive with no pending tag — re-request
+                    set_tier(b["name"], "Hot", priority="High")
+                    pending[label] = {"blob": b["name"], "size": b["size"],
+                                      "at": datetime.datetime.now(datetime.timezone.utc).isoformat()}
+                    log("re-initiated rehydration for %s" % b["name"])
+                    continue
+                except Exception as e:
+                    chk("%s restore drill" % label, False, str(e)[:160])
+                    pending.pop(label, None)
+                    continue
+
+            # nothing pending: pick one small archived blob and initiate rehydration for next run
+            try:
+                cands = [b for b in list_blobs(prefix)
+                         if b["tier"] == "Archive" and 10 * 1024 < b["size"] <= MAX_DRILL_BYTES
+                         and not os.path.basename(b["name"]).startswith("_")]
+                if not cands:
+                    chk("%s drill pick" % label, False, "no small Archive blob to rehydrate")
+                    continue
+                pick = random.choice(sorted(cands, key=lambda x: x["name"]))
+                set_tier(pick["name"], "Hot", priority="High")
+                pending[label] = {"blob": pick["name"], "size": pick["size"],
+                                  "at": datetime.datetime.now(datetime.timezone.utc).isoformat()}
+                chk("%s drill pick" % label, True,
+                    "rehydrating %s (%d bytes) for next run" % (pick["name"].split("/")[-1], pick["size"]))
+            except Exception as e:
+                chk("%s drill pick" % label, False, str(e)[:160])
+
+
+    def post(msg):
+        body = json.dumps({"content": msg[:1900], "allowed_mentions": {"parse": []}}).encode()
+        try:
+            urllib.request.urlopen(urllib.request.Request(
+                WH, data=body, headers={"Content-Type": "application/json",
+                                        "User-Agent": "HermesRestoreDrill/1.0"}), timeout=30)
+        except Exception as e:
+            log("discord post failed: %s" % e)
+
+
+    def main():
+        state = {}
+        if os.path.exists(STATE):
+            try:
+                state = json.load(open(STATE))
+            except Exception:
+                state = {}
+
+        log("== db chains")
+        for db in PG_DBS:
+            verify_chain("db pg/%s" % db, "db/pg/%s/" % db, check_pg_dump)
+        for h in SQLITE_HOSTS:
+            verify_chain("db sqlite/%s" % h, "db/sqlite/%s/" % h, check_sqlite_tar)
+        verify_chain("db files/openwebui", "db/files/openwebui/",
+                     lambda p: check_sqlite_tar(p, want_uploads=True))
+
+        log("== etcd + configs")
+        verify_etcd()
+        verify_chain("pve config", "config/pve-config-", lambda p: check_targz_listing(p, ".json"))
+        verify_chain("truenas config", "configs/truenas/", lambda p: check_targz_listing(p))
+        for h in OPENWRT_HOSTS:
+            verify_chain("openwrt %s" % h, "configs/openwrt/%s/" % h, lambda p: check_targz_listing(p))
+        verify_chain("immich db", "immich-db/", check_pg_dump)
+
+        log("== archive restore drill")
+        archive_drill(state)
+
+        fails = [r for r in results if not r[0]]
+        ok = not fails
+        state["last"] = {"at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                         "ok": ok, "passed": len(results) - len(fails), "failed": len(fails),
+                         "failures": [n for _o, n, _d in fails][:10]}
+        tmp = STATE + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump(state, fh, indent=1)
+        os.replace(tmp, STATE)
+
+        lines = ["**restore drill %s** — %d passed, %d failed"
+                 % ("PASS" if ok else "FAIL", len(results) - len(fails), len(fails))]
+        for o, n, d in results:
+            if not o:
+                lines.append("❌ %s — %s" % (n, d[:140]))
+        post("\n".join(lines)[:1900])
+        log("%d passed, %d failed" % (len(results) - len(fails), len(fails)))
+        return 0 if ok else 1
 
 
     if __name__ == "__main__":
@@ -1661,286 +2498,8 @@ data:
 
     if __name__ == "__main__":
         sys.exit(main())
-  db-backup.py: |
-    #!/usr/bin/env python3
-    """Nightly database backups: pg-shared + the sqlite-only apps.
-
-    Postgres (pg-shared, namespace pg): one `pg_dump -Fc` per application database, taken over the
-    network as the owning role (no superuser, no kubectl exec). Runs from the postgres:19-alpine job
-    image so the client major matches the server.
-
-    SQLite (apps with no Postgres backend):
-      ct104             media stack (prowlarr, radarr, sonarr, jellyfin, sabnzbd, maintainerr, aurral)
-      ct111             heimdall (the CT111 docker instance)
-      heimdall-lan      the k8s heimdall on the truenas-iscsi PVC (read through the Kubernetes exec API)
-    Each file is copied with sqlite3's online backup API inside the app's own host — the app keeps
-    running and the snapshot is consistent even with a hot journal or WAL.
-
-    Every payload is encrypted with the same ABK1 format as the photos/docs/configs archive (zstd +
-    AES-256-CTR + sha256 header), uploaded to Hot tier, read back and compared before any older copy
-    is pruned (keep 2 per source). A plaintext copy stays in the HDD-pool staging folder.
-
-    NOTE: encrypt()/decrypt() must stay byte-identical with immich-azure-sync.py — one key, one format.
-    """
-    import base64, datetime, hashlib, hmac, io, os, subprocess, sys, tarfile, tempfile
-    import urllib.error, urllib.parse, urllib.request
-    import xml.etree.ElementTree as ET
-
-    ACCT = "nasxeon"
-    CONTAINER = "nas-backup"
-    VER = "2021-12-02"
-    PREFIX = "db/"
-    LOCAL_ROOT = "/staging/configs/db"
-    KEEP_AZURE = 2
-    KEEP_LOCAL = 2
-
-    PG_HOST = "pg-shared.pg.svc.cluster.local"
-    PG_DBS = ["tandoor", "hydra", "kratos", "grafana", "openwebui", "donetick", "seerr"]
-
-    SECRETS = "/dbsecrets"
-    SSH_KEY = SECRETS + "/ssh-key"
-
-    # ssh targets: name -> (host, user, sqlite paths) — sqlite3 .backup runs on the host as root
-    SQLITE_HOSTS = {
-        "ct104": ("192.168.12.142", "nikhil", [
-            "/opt/appdata/prowlarr/prowlarr.db",
-            "/opt/appdata/radarr/radarr.db",
-            "/opt/appdata/sonarr/sonarr.db",
-            "/opt/appdata/jellyfin/data/jellyfin.db",
-            "/opt/appdata/sabnzbd/admin/history1.db",
-            "/opt/appdata/maintainerr/maintainerr.sqlite",
-            "/opt/appdata/aurral/aurral.db",
-        ]),
-        "ct111": ("192.168.12.173", "nikhil", [
-            "/opt/ory/heimdall/config/www/app.sqlite",
-        ]),
-    }
-
-    AZKEY = base64.b64decode(open("/secrets/azure-account-key").read().strip())
-    ENCKEY_HEX = open("/secrets/azure-backup-key").read().strip()
-    MAGIC = b"ABK1"
-    STAMP = datetime.datetime.now().strftime("%Y%m%d-%H%M")
-
-
-    def log(msg):
-        print("%s %s" % (datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), msg), flush=True)
-
-
-    # ---------- Azure (SharedKey) ----------
-    def az(verb, path="", query="", data=None, ctype="", timeout=300, tier=None):
-        now = datetime.datetime.now(datetime.timezone.utc).strftime("%a, %d %b %Y %H:%M:%S GMT")
-        h = {"x-ms-date": now, "x-ms-version": VER}
-        if data is not None:
-            ctype = ctype or "application/octet-stream"
-            h["x-ms-blob-type"] = "BlockBlob"
-            if tier:
-                h["x-ms-access-tier"] = tier
-            h["Content-Type"] = ctype
-            h["Content-Length"] = str(len(data))
-        ch = "".join("%s:%s\n" % (k.lower(), h[k]) for k in sorted(h) if k.lower().startswith("x-ms-"))
-        enc = urllib.parse.quote(path or "", safe="/")
-        cr = "/%s/%s/%s" % (ACCT, CONTAINER, enc)
-        for kv in sorted([q for q in query.split("&") if q]):
-            k, v = (kv.split("=", 1) + [""])[:2]
-            cr += "\n%s:%s" % (k, urllib.parse.unquote(v))
-        parts = [verb, "", "", h.get("Content-Length", ""), "", ctype, "", "", "", "", "", ""]
-        sts = "\n".join(parts) + "\n" + ch + cr
-        sig = base64.b64encode(hmac.new(AZKEY, sts.encode(), hashlib.sha256).digest()).decode()
-        h["Authorization"] = "SharedKey %s:%s" % (ACCT, sig)
-        url = "https://%s.blob.core.windows.net/%s/%s" % (ACCT, CONTAINER, enc)
-        if query:
-            url += "?" + query
-        return urllib.request.urlopen(urllib.request.Request(url, data=data, headers=h, method=verb),
-                                      timeout=timeout)
-
-
-    def list_prefix(prefix):
-        out, marker = [], ""
-        while True:
-            q = "restype=container&comp=list&prefix=%s&maxresults=1000" % urllib.parse.quote(prefix)
-            if marker:
-                q += "&marker=" + urllib.parse.quote(marker)
-            root = ET.fromstring(az("GET", "", q).read())
-            for bl in root.iter("Blob"):
-                n, s, lm = bl.findtext("Name"), bl.findtext("Properties/Content-Length"), \
-                    bl.findtext("Properties/Last-Modified")
-                if n:
-                    out.append((n, int(s or 0), lm))
-            m = root.findtext("NextMarker")
-            if not m:
-                break
-            marker = m
-        return out
-
-
-    # ---------- ABK1 (identical to immich-azure-sync.py) ----------
-    def encrypt(data, compress_level=0):
-        payload = data
-        if compress_level:
-            payload = subprocess.run(["zstd", "-q", "-c", "-%d" % compress_level, "-"],
-                                     input=payload, capture_output=True, check=True).stdout
-        iv = os.urandom(16)
-        ct = subprocess.run(["openssl", "enc", "-aes-256-ctr", "-K", ENCKEY_HEX,
-                             "-iv", iv.hex(), "-nosalt"], input=payload,
-                            capture_output=True, check=True).stdout
-        return MAGIC + iv + hashlib.sha256(data).digest() + ct
-
-
-    def decrypt(blob_bytes):
-        if blob_bytes[:4] != MAGIC:
-            raise ValueError("not an ABK1 object")
-        iv, want, ct = blob_bytes[4:20], blob_bytes[20:52], blob_bytes[52:]
-        payload = subprocess.run(["openssl", "enc", "-d", "-aes-256-ctr", "-K", ENCKEY_HEX,
-                                  "-iv", iv.hex(), "-nosalt"], input=ct,
-                                 capture_output=True, check=True).stdout
-        if hashlib.sha256(payload).digest() == want:
-            return payload, False
-        plain = subprocess.run(["zstd", "-d", "-q", "-c", "-"], input=payload,
-                               capture_output=True, check=True).stdout
-        if hashlib.sha256(plain).digest() != want:
-            raise ValueError("sha256 mismatch after decompression")
-        return plain, True
-
-
-    # ---------- sources ----------
-    def pg_dump(db):
-        env = dict(os.environ, PGPASSWORD=os.environ[db.upper() + "_PASSWORD"])
-        p = subprocess.run(["pg_dump", "-Fc", "-h", PG_HOST, "-p", "5432", "-U", db, "-d", db],
-                           env=env, capture_output=True)
-        if p.returncode != 0:
-            raise RuntimeError("pg_dump %s failed: %s" % (db, p.stderr.decode()[:300]))
-        return p.stdout
-
-
-    REMOTE_SCRIPT = r'''import sqlite3, sys, tarfile, tempfile, os
-    paths = __PATHS__
-    out = sys.stdout.buffer
-    tf = tarfile.open(fileobj=out, mode="w|")
-    for p in paths:
-        if not os.path.exists(p):
-            sys.stderr.write("missing %s\n" % p)
-            continue
-        fd, tmp = tempfile.mkstemp(suffix=".db", dir="/tmp"); os.close(fd)
-        src = sqlite3.connect(p, timeout=20)
-        dst = sqlite3.connect(tmp)
-        src.backup(dst); dst.close(); src.close()
-        tf.add(tmp, arcname=p.lstrip("/"))
-        os.unlink(tmp)
-    tf.close()
-    '''
-
-
-    def tar_from_host(name):
-        host, user, paths = SQLITE_HOSTS[name]
-        p = subprocess.run(
-            ["ssh", "-i", SSH_KEY, "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no",
-             "-o", "UserKnownHostsFile=/dev/null", "-o", "ConnectTimeout=15",
-             "%s@%s" % (user, host), "sudo -n python3 -"],
-            input=REMOTE_SCRIPT.replace("__PATHS__", repr(paths)).encode(), capture_output=True)
-        if p.returncode != 0:
-            raise RuntimeError("ssh %s failed: %s" % (host, p.stderr.decode()[-300:]))
-        if len(p.stdout) < 512:
-            raise RuntimeError("ssh %s returned %d bytes" % (host, len(p.stdout)))
-        if p.stderr:
-            log("  %s stderr: %s" % (name, p.stderr.decode().strip().replace("\n", "; ")[:200]))
-        return p.stdout
-
-
-    def heimdall_lan_tar():
-        sa = "/var/run/secrets/kubernetes.io/serviceaccount"
-        base = ["kubectl", "--server=https://kubernetes.default.svc",
-                "--token=" + open(sa + "/token").read().strip(),
-                "--certificate-authority=" + sa + "/ca.crt", "-n", "admin-dash"]
-        gp = subprocess.run(base + ["get", "pods", "-l", "app=heimdall-lan", "-o",
-                                    "jsonpath={.items[0].metadata.name}"], capture_output=True)
-        if gp.returncode != 0 or not gp.stdout.strip():
-            raise RuntimeError("heimdall-lan pod lookup failed: %s" % gp.stderr.decode()[-200:])
-        pod = gp.stdout.decode().strip()
-        p = subprocess.run(base + ["exec", pod, "-c", "heimdall", "--", "sh", "-c",
-                                   "base64 -w0 /config/www/app.sqlite"], capture_output=True)
-        if p.returncode != 0:
-            raise RuntimeError("kubectl exec failed: %s" % p.stderr.decode()[-300:])
-        raw = base64.b64decode(p.stdout.strip())
-        if not raw.startswith(b"SQLite format 3"):
-            raise RuntimeError("heimdall-lan app.sqlite: unexpected header %r" % raw[:16])
-        buf = io.BytesIO()
-        tf = tarfile.open(fileobj=buf, mode="w")
-        ti = tarfile.TarInfo("config/www/app.sqlite")
-        ti.size = len(raw)
-        ti.mtime = int(datetime.datetime.now().timestamp())
-        tf.addfile(ti, io.BytesIO(raw))
-        tf.close()
-        return buf.getvalue()
-
-
-    # ---------- ship one source ----------
-    def ship(src, ext, payload):
-        """Encrypt, upload Hot, verify round trip, keep 2 in azure + 2 plaintext local copies."""
-        prefix = PREFIX + src + "/"
-        name = "%s-%s.%s" % (src.split("/")[-1], STAMP, ext)
-        blob = prefix + name + ".zst.enc"
-
-        enc = encrypt(payload, compress_level=3)
-        az("PUT", blob, data=enc, tier="Hot")
-        back = az("GET", blob).read()
-        plain, decompressed = decrypt(back)
-        if hashlib.sha256(plain).hexdigest() != hashlib.sha256(payload).hexdigest():
-            raise RuntimeError("round-trip mismatch for %s — NOT pruning older copies" % src)
-        log("  %-24s %8.1f KiB raw -> %7.1f KiB enc, verified%s"
-            % (src, len(payload) / 1024.0, len(enc) / 1024.0, " (zstd)" if decompressed else ""))
-
-        # local plaintext copy for a quick restore
-        ldir = os.path.join(LOCAL_ROOT, src)
-        os.makedirs(ldir, exist_ok=True)
-        tmp = os.path.join(ldir, name + ".tmp")
-        with open(tmp, "wb") as fh:
-            fh.write(payload)
-        os.replace(tmp, os.path.join(ldir, name))
-        local = sorted(f for f in os.listdir(ldir) if not f.endswith(".tmp"))
-        for old in local[:-KEEP_LOCAL]:
-            os.remove(os.path.join(ldir, old))
-
-        # retention in azure, only after the new blob is proven
-        blobs = sorted((b[0] for b in list_prefix(prefix)), reverse=True)
-        for old in blobs[KEEP_AZURE:]:
-            try:
-                az("DELETE", old)
-            except urllib.error.HTTPError as e:
-                log("  prune %s failed: %s" % (old, e.code))
-        return blob
-
-
-    def main():
-        failed = []
-        log("== postgres (pg-shared)")
-        for db in PG_DBS:
-            try:
-                ship("pg/" + db, "dump", pg_dump(db))
-            except Exception as e:
-                log("FAIL pg/%s: %s" % (db, e))
-                failed.append("pg/" + db)
-
-        log("== sqlite")
-        targets = [(n, tar_from_host) for n in SQLITE_HOSTS]
-        targets.append(("heimdall-lan", lambda name: heimdall_lan_tar()))
-        for name, fn in targets:
-            try:
-                ship("sqlite/" + name, "tar", fn(name))
-            except Exception as e:
-                log("FAIL sqlite/%s: %s" % (name, e))
-                failed.append("sqlite/" + name)
-
-        if failed:
-            log("FAILED sources: %s" % ", ".join(failed))
-            return 1
-        log("all %d sources backed up and verified" % (len(PG_DBS) + len(targets)))
-        return 0
-
-
-    if __name__ == "__main__":
-        sys.exit(main())
-
 kind: ConfigMap
 metadata:
   name: backup-scripts
   namespace: backup
+

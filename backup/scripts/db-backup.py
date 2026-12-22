@@ -12,6 +12,9 @@ SQLite (apps with no Postgres backend):
 Each file is copied with sqlite3's online backup API inside the app's own host — the app keeps
 running and the snapshot is consistent even with a hot journal or WAL.
 
+App files not held in Postgres:
+  openwebui         /app/backend/data/{uploads,vector_db} from the open-webui pod (tar via exec)
+
 Every payload is encrypted with the same ABK1 format as the photos/docs/configs archive (zstd +
 AES-256-CTR + sha256 header), uploaded to Hot tier, read back and compared before any older copy
 is pruned (keep 2 per source). A plaintext copy stays in the HDD-pool staging folder.
@@ -246,6 +249,29 @@ def ship(src, ext, payload):
     return blob
 
 
+def openwebui_files_tar():
+    """User uploads + vector store live on the open-webui PVC, not in Postgres."""
+    sa = "/var/run/secrets/kubernetes.io/serviceaccount"
+    base = ["kubectl", "--server=https://kubernetes.default.svc",
+            "--token=" + open(sa + "/token").read().strip(),
+            "--certificate-authority=" + sa + "/ca.crt", "-n", "llm"]
+    gp = subprocess.run(base + ["get", "pods", "-l", "app=open-webui", "-o",
+                                "jsonpath={.items[0].metadata.name}"], capture_output=True)
+    if gp.returncode != 0 or not gp.stdout.strip():
+        raise RuntimeError("open-webui pod lookup failed: %s" % gp.stderr.decode()[-200:])
+    pod = gp.stdout.decode().strip()
+    p = subprocess.run(base + ["exec", pod, "-c", "open-webui", "--", "sh", "-c",
+                               "cd /app/backend/data && tar czf - uploads vector_db | base64 -w0"],
+                       capture_output=True)
+    if p.returncode != 0:
+        raise RuntimeError("kubectl exec failed: %s" % p.stderr.decode()[-300:])
+    raw = base64.b64decode(p.stdout.strip())
+    names = tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz").getnames()
+    if not names:
+        raise RuntimeError("open-webui tar is empty")
+    return raw
+
+
 def main():
     failed = []
     log("== postgres (pg-shared)")
@@ -266,10 +292,17 @@ def main():
             log("FAIL sqlite/%s: %s" % (name, e))
             failed.append("sqlite/" + name)
 
+    log("== app files")
+    try:
+        ship("files/openwebui", "tar.gz", openwebui_files_tar())
+    except Exception as e:
+        log("FAIL files/openwebui: %s" % (e,))
+        failed.append("files/openwebui")
+
     if failed:
         log("FAILED sources: %s" % ", ".join(failed))
         return 1
-    log("all %d sources backed up and verified" % (len(PG_DBS) + len(targets)))
+    log("all %d sources backed up and verified" % (len(PG_DBS) + len(targets) + 1))
     return 0
 
 

@@ -212,6 +212,7 @@ def main():
         expected = ["db/pg/" + d for d in ("tandoor", "hydra", "kratos", "grafana", "openwebui",
                                            "donetick", "seerr")]
         expected += ["db/sqlite/" + h for h in ("ct104", "ct111", "heimdall-lan")]
+        expected += ["db/files/openwebui"]
         missing = [s for s in expected if s not in srcs]
         stale = []
         for s in expected:
@@ -224,6 +225,20 @@ def main():
         over = [s for s in expected if len(srcs.get(s, [])) > 2]
         chk("db retention", not over,
             "%d source(s) over 2 copies: %s" % (len(over), ", ".join(over) or "-"), warn=True)
+        # --- monthly restore drill: state written by the restore-drill CronJob to the same PVC
+        sp = "/state/restore-drill.json"
+        if os.path.exists(sp):
+            st = json.load(open(sp))
+            last = st.get("last") or {}
+            age = None
+            if last.get("at"):
+                age = (NOW - datetime.datetime.fromisoformat(last["at"])).total_seconds() / 86400
+            chk("restore drill", bool(last.get("ok")) and age is not None and age < 40,
+                "last %s, %d pass / %d fail, %s"
+                % ("PASS" if last.get("ok") else "FAIL", last.get("passed", 0), last.get("failed", 0),
+                   "never" if age is None else "%.1f days ago" % age))
+        else:
+            chk("restore drill", False, "no drill state on backup-state PVC yet")
         # duplicates should be gone
         for pre in ("k3s_pool/", "zfs/"):
             left = az_list("nas-backup", pre)

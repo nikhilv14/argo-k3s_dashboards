@@ -7,9 +7,10 @@ local snapshots onto the NAS export, and node1 writes there directly via etcd-sn
 No SSH, no node credentials.
 
   /collected/*            snapshots collected from the two VM control planes
-  keeps 7 per node in Azure, Archive tier
+  keeps 7 per node in Azure, Archive tier, encrypted with the shared ABK1 format
+  (a k3s etcd snapshot holds every cluster Secret: CA keys, tokens, SealedSecrets key)
 """
-import base64, datetime, hashlib, hmac, json, os, re, ssl, sys
+import base64, datetime, hashlib, hmac, json, os, re, ssl, subprocess, sys
 import urllib.error, urllib.parse, urllib.request
 import xml.etree.ElementTree as ET
 
@@ -22,14 +23,45 @@ VER = "2021-12-02"
 WH = open("/secrets/discord-webhook").read().strip()
 AZKEY = open("/secrets/azure-account-key").read().strip()
 KEY = base64.b64decode(AZKEY)
+ENCKEY_HEX = open("/secrets/azure-backup-key").read().strip()
+MAGIC = b"ABK1"
 
 
-def blob_request(verb, path, query="", data=None, tier=None):
+# ---------- ABK1 (identical to db-backup.py / immich-azure-sync.py) ----------
+def encrypt(data, compress_level=3):
+    payload = subprocess.run(["zstd", "-q", "-c", "-%d" % compress_level, "-"],
+                             input=data, capture_output=True, check=True).stdout
+    iv = os.urandom(16)
+    ct = subprocess.run(["openssl", "enc", "-aes-256-ctr", "-K", ENCKEY_HEX,
+                         "-iv", iv.hex(), "-nosalt"], input=payload,
+                        capture_output=True, check=True).stdout
+    return MAGIC + iv + hashlib.sha256(data).digest() + ct
+
+
+def decrypt(blob_bytes):
+    if blob_bytes[:4] != MAGIC:
+        raise ValueError("not an ABK1 object")
+    iv, want, ct = blob_bytes[4:20], blob_bytes[20:52], blob_bytes[52:]
+    payload = subprocess.run(["openssl", "enc", "-d", "-aes-256-ctr", "-K", ENCKEY_HEX,
+                              "-iv", iv.hex(), "-nosalt"], input=ct,
+                             capture_output=True, check=True).stdout
+    if hashlib.sha256(payload).digest() == want:
+        return payload
+    plain = subprocess.run(["zstd", "-d", "-q", "-c", "-"], input=payload,
+                           capture_output=True, check=True).stdout
+    if hashlib.sha256(plain).digest() != want:
+        raise ValueError("sha256 mismatch after decompression")
+    return plain
+
+
+def blob_request(verb, path, query="", data=None, tier=None, headers=None):
     """Signed SharedKey request. Two things bite here and both give a bare 403:
     every x-ms-* header must appear in the canonical headers (sorted, lowercased), and
     Content-Length/Content-Type must sit in slots 4 and 6 of the string-to-sign."""
     now = datetime.datetime.now(datetime.timezone.utc).strftime("%a, %d %b %Y %H:%M:%S GMT")
     h = {"x-ms-date": now, "x-ms-version": VER}
+    for k, v in (headers or {}).items():
+        h[k] = v
     ctype = ""
     if tier:
         h["x-ms-access-tier"] = tier
@@ -38,6 +70,8 @@ def blob_request(verb, path, query="", data=None, tier=None):
         h["x-ms-blob-type"] = "BlockBlob"
         h["Content-Type"] = ctype
         h["Content-Length"] = str(len(data))
+    elif verb == "PUT":
+        h["Content-Length"] = "0"
     ch = "".join("%s:%s\n" % (k.lower(), h[k]) for k in sorted(h) if k.lower().startswith("x-ms-"))
     enc = urllib.parse.quote(path or "", safe="/")
     cr = "/%s/%s/%s" % (ACCT, CONTAINER, enc)
@@ -112,6 +146,7 @@ def main():
         return 1
 
     existing = dict(list_prefix(PREFIX))
+
     uploaded, present, failed = [], [], []
     for node, path in sorted(files.items()):
         blob = PREFIX + os.path.basename(path)
@@ -121,8 +156,16 @@ def main():
             continue
         try:
             with open(path, "rb") as fh:
-                blob_request("PUT", blob, data=fh.read(), tier="Archive")
-            print("uploaded %s (%d MiB)" % (blob, size // 2**20))
+                raw = fh.read()
+            enc = encrypt(raw)
+            # Hot first so the read-back proof is possible, then move to Archive
+            blob_request("PUT", blob, data=enc, tier="Hot")
+            back = decrypt(blob_request("GET", blob).read())
+            if hashlib.sha256(back).digest() != hashlib.sha256(raw).digest():
+                raise RuntimeError("round-trip mismatch after upload")
+            blob_request("PUT", blob, query="comp=tier", tier="Archive")
+            print("uploaded %s (%d MiB raw -> %d MiB encrypted, verified)"
+                  % (blob, size // 2**20, len(enc) // 2**20))
             uploaded.append("%s (%d MiB)" % (node, size // 2**20))
         except urllib.error.HTTPError as e:
             detail = "%s %s" % (e.code, e.read().decode()[:140])
@@ -153,7 +196,7 @@ def main():
         post("**etcd archive PARTIAL** %d uploaded, %d already archived, %d failed — %s"
              % (len(uploaded), len(present), len(failed), "; ".join(failed)[:600]))
         return 1
-    post("**etcd archive OK** %d uploaded, %d already archived (%s), pruned %d old blob(s)"
+    post("**etcd archive OK** %d uploaded (ABK1 encrypted), %d already archived (%s), pruned %d old blob(s)"
          % (len(uploaded), len(present), ", ".join(uploaded or present)[:400], pruned))
     return 0
 
