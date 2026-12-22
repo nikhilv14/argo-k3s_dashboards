@@ -1,0 +1,13 @@
+---
+apiVersion: bitnami.com/v1alpha1
+kind: SealedSecret
+metadata:
+  name: grafana-db
+  namespace: monitoring
+spec:
+  encryptedData:
+    GF_DATABASE_PASSWORD: AgCAGC5Hs6SNZ4gOcaV2Xc5l9m6bOnLAAMo11wo+H4EfpYs6+JrfSBvTNx80OQJRVkacWel/l4J26R6UQttRQen53HTtSCI68mmU8uijy6yUMgbDj8/ZcWUElmkRskUrR7E6ZzE18tFEWaD0tC64zPWm5TvnALKnCHjud2XQbjOGgXp43DxfGs8sAioNVtyB5g0Ee79mppYUa5gwy7LE259b2GS20cmZQipwJ+9n7OJ+YzuTBRCvIsyy6dF2cj+ik0pKi/+sKkEu3kLgtrv4LoKYH67r0oJLuGBQqFNS1adQ5a9eGRxEAOMni1Zezn+lC/AOTThG0sZnJoNGnjvgcHRcdVOMgS+fHyF/g6OpJvQ0IPfMtoqxBdtZaZfswdnwiDqe80OKEfgx64zcyMU2KGl6kv89TdzbKFymyYlxe/V1bqB66jSgxmB1k2yZpYUHUErEqsEdvWKuHmXqRNNI1vNQ9eyPt5M0Hq1b6eSb2fZYbM+49ao+NITeDUv8VwQnKPB7AXeENk77kNLa8TwbWxqNa1xjn3RWz4etSaTL+mVeF5hIU3aAAkz2QZHRGH1GdewnxEvPq99OOyR257av1cOJtpzZ4OWxWZAEigki9ipBI1SHyCd4pn3qXc8ljGSGKj6p+RFEdWgQcAKuxSys+z0AJXV0Qdvu5nZI9rwGL5d9zFh2VUPAZBcKBUjtEVvrvYWprgV5fkw1hJDPYOQQAsBEbR4hmH2x02Y+FaQU+WPwWlhBYdH3YTIndN+2Gh9jLTY=
+  template:
+    metadata:
+      name: grafana-db
+      namespace: monitoring
