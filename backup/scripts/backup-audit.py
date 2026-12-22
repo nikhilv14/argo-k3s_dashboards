@@ -202,6 +202,28 @@ def main():
                                        "" if len(ha) == 1 else "s"))
         chk("ha retention", len(ha) <= 2, "%d blob(s), policy keeps 2" % len(ha), warn=True)
 
+        # --- db backups: pg-shared per-database dumps + sqlite app snapshots
+        dball = az_list("nas-backup", "db/")
+        srcs = {}
+        for name, _sz, lm in dball:
+            parts = name.split("/")
+            if len(parts) >= 4:
+                srcs.setdefault("/".join(parts[:3]), []).append((name, _sz, lm))
+        expected = ["db/pg/" + d for d in ("tandoor", "hydra", "kratos", "grafana", "openwebui",
+                                           "donetick", "seerr")]
+        expected += ["db/sqlite/" + h for h in ("ct104", "ct111", "heimdall-lan")]
+        missing = [s for s in expected if s not in srcs]
+        stale = []
+        for s in expected:
+            h = age_h(newest(srcs.get(s, [])))
+            if h is None or h >= 26:
+                stale.append("%s=%s" % (s.split("/", 2)[-1], "none" if h is None else "%.1fh" % h))
+        chk("db backups", not missing and not stale,
+            "missing: %s; stale: %s" % (",".join(m.split("/", 2)[-1] for m in missing) or "-",
+                                        ", ".join(stale) or "-"))
+        over = [s for s in expected if len(srcs.get(s, [])) > 2]
+        chk("db retention", not over,
+            "%d source(s) over 2 copies: %s" % (len(over), ", ".join(over) or "-"), warn=True)
         # duplicates should be gone
         for pre in ("k3s_pool/", "zfs/"):
             left = az_list("nas-backup", pre)

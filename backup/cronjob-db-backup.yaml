@@ -1,0 +1,53 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: db-backup
+  namespace: backup
+spec:
+  # daily 05:45 — after openwrt-config-ship (05:15); ~10 sources, ~2 min typical
+  schedule: "45 5 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 2400
+      template:
+        spec:
+          serviceAccountName: db-backup
+          restartPolicy: Never
+          containers:
+            - name: backup
+              # postgres:16-alpine for a matching pg_dump; python3/zstd/openssl/ssh bolted on at start
+              image: postgres:16-alpine
+              command: ["/bin/sh", "-c"]
+              args:
+                - |
+                  set -e
+                  apk add --no-cache python3 zstd openssl openssh-client curl >/dev/null 2>&1
+                  curl -sSfL -o /usr/local/bin/kubectl \
+                    https://dl.k8s.io/release/v1.36.5/bin/linux/amd64/kubectl && chmod +x /usr/local/bin/kubectl
+                  exec python3 /scripts/db-backup.py
+              env:
+                - {name: TANDOOR_PASSWORD, valueFrom: {secretKeyRef: {name: db-backup-secrets, key: TANDOOR_PASSWORD}}}
+                - {name: HYDRA_PASSWORD, valueFrom: {secretKeyRef: {name: db-backup-secrets, key: HYDRA_PASSWORD}}}
+                - {name: KRATOS_PASSWORD, valueFrom: {secretKeyRef: {name: db-backup-secrets, key: KRATOS_PASSWORD}}}
+                - {name: GRAFANA_PASSWORD, valueFrom: {secretKeyRef: {name: db-backup-secrets, key: GRAFANA_PASSWORD}}}
+                - {name: OPENWEBUI_PASSWORD, valueFrom: {secretKeyRef: {name: db-backup-secrets, key: OPENWEBUI_PASSWORD}}}
+                - {name: DONETICK_PASSWORD, valueFrom: {secretKeyRef: {name: db-backup-secrets, key: DONETICK_PASSWORD}}}
+                - {name: SEERR_PASSWORD, valueFrom: {secretKeyRef: {name: db-backup-secrets, key: SEERR_PASSWORD}}}
+              volumeMounts:
+                - {name: scripts, mountPath: /scripts, readOnly: true}
+                - {name: credentials, mountPath: /secrets, readOnly: true}
+                - {name: dbsecrets, mountPath: /dbsecrets, readOnly: true}
+                - {name: staging, mountPath: /staging}
+          volumes:
+            - name: scripts
+              configMap: {name: backup-scripts}
+            - name: credentials
+              secret: {secretName: backup-credentials, defaultMode: 0400}
+            - name: dbsecrets
+              secret: {secretName: db-backup-secrets, defaultMode: 0400}
+            - name: staging
+              nfs: {server: 192.168.12.50, path: /mnt/Generic_1TB/backups/azure-staging}
