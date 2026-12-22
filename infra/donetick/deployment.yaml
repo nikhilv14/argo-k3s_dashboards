@@ -44,22 +44,22 @@ spec:
               value: /data/donetick.db
               # shared Postgres (pg-shared): sqlite donetick.db was migrated 2026-12-22
               - name: DT_DATABASE_TYPE
-                value: postgres
+              value: postgres
               - name: DT_DATABASE_HOST
-                value: pg-shared.pg.svc.cluster.local
+              value: pg-shared.pg.svc.cluster.local
               - name: DT_DATABASE_PORT
-                value: "5432"
+              value: "5432"
               - name: DT_DATABASE_USER
-                value: donetick
+              value: donetick
               - name: DT_DATABASE_NAME
-                value: donetick
+              value: donetick
               - name: DT_DATABASE_MIGRATION
-                value: "true"
+              value: "true"
               - name: DT_DATABASE_PASSWORD
-                valueFrom:
-                  secretKeyRef:
-                    name: donetick-secrets
-                    key: DONETICK_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: donetick-secrets
+                  key: DONETICK_DB_PASSWORD
             - name: TZ
               value: Europe/Dublin
             # viper prefix DT + "." -> "_" replacer: these override the empty
