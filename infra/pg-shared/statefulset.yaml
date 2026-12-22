@@ -5,7 +5,7 @@ metadata:
   namespace: pg
 spec:
   serviceName: pg-shared
-  replicas: 1
+  replicas: 0   # old PG 16 instance, kept as rollback until PG 19 is proven
   selector:
     matchLabels:
       app: pg-shared

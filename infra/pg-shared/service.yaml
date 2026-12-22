@@ -5,7 +5,7 @@ metadata:
   namespace: pg
 spec:
   selector:
-    app: pg-shared
+    app: pg-shared-19
   ports:
     - name: postgres
       port: 5432
@@ -22,7 +22,7 @@ metadata:
 spec:
   type: LoadBalancer
   selector:
-    app: pg-shared
+    app: pg-shared-19
   ports:
     - name: postgres
       port: 5432
