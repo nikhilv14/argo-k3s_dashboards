@@ -64,6 +64,12 @@ spec:
                 secretKeyRef:
                   name: webui-secret
                   key: WEBUI_SECRET_KEY
+            # shared Postgres (pg-shared): sqlite webui.db was migrated 2026-12-22
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: openwebui-db
+                  key: DATABASE_URL
             - name: WEBUI_URL
               value: https://chat.daemonagent.net
             # SSO: Open WebUI is a native OIDC client of Hydra (client 'openwebui').
