@@ -7,7 +7,7 @@ local snapshots onto the NAS export, and node1 writes there directly via etcd-sn
 No SSH, no node credentials.
 
   /collected/*            snapshots collected from the two VM control planes
-  keeps 7 per node in Azure, Archive tier, encrypted with the shared ABK1 format
+  keeps 7 per node in Azure Hot tier (small, needs a fast restore), ABK1 encrypted
   (a k3s etcd snapshot holds every cluster Secret: CA keys, tokens, SealedSecrets key)
 """
 import base64, datetime, hashlib, hmac, json, os, re, ssl, subprocess, sys
@@ -161,12 +161,12 @@ def main():
             with open(path, "rb") as fh:
                 raw = fh.read()
             enc = encrypt(raw)
-            # Hot first so the read-back proof is possible, then move to Archive
+            # Hot tier on purpose: ~8 MiB compressed each, restore must not wait on rehydration,
+            # and the monthly restore-drill reads them back to prove the key
             blob_request("PUT", blob, data=enc, tier="Hot")
             back = decrypt(blob_request("GET", blob).read())
             if hashlib.sha256(back).digest() != hashlib.sha256(raw).digest():
                 raise RuntimeError("round-trip mismatch after upload")
-            blob_request("PUT", blob, query="comp=tier", tier="Archive")
             print("uploaded %s (%d MiB raw -> %d MiB encrypted, verified)"
                   % (blob, size // 2**20, len(enc) // 2**20))
             uploaded.append("%s (%d MiB)" % (node, size // 2**20))

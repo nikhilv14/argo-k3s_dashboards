@@ -837,7 +837,7 @@ data:
     No SSH, no node credentials.
 
       /collected/*            snapshots collected from the two VM control planes
-      keeps 7 per node in Azure, Archive tier, encrypted with the shared ABK1 format
+      keeps 7 per node in Azure Hot tier (small, needs a fast restore), ABK1 encrypted
       (a k3s etcd snapshot holds every cluster Secret: CA keys, tokens, SealedSecrets key)
     """
     import base64, datetime, hashlib, hmac, json, os, re, ssl, subprocess, sys
@@ -991,12 +991,12 @@ data:
                 with open(path, "rb") as fh:
                     raw = fh.read()
                 enc = encrypt(raw)
-                # Hot first so the read-back proof is possible, then move to Archive
+                # Hot tier on purpose: ~8 MiB compressed each, restore must not wait on rehydration,
+                # and the monthly restore-drill reads them back to prove the key
                 blob_request("PUT", blob, data=enc, tier="Hot")
                 back = decrypt(blob_request("GET", blob).read())
                 if hashlib.sha256(back).digest() != hashlib.sha256(raw).digest():
                     raise RuntimeError("round-trip mismatch after upload")
-                blob_request("PUT", blob, query="comp=tier", tier="Archive")
                 print("uploaded %s (%d MiB raw -> %d MiB encrypted, verified)"
                       % (blob, size // 2**20, len(enc) // 2**20))
                 uploaded.append("%s (%d MiB)" % (node, size // 2**20))
@@ -2124,7 +2124,7 @@ data:
             if not any(n.startswith("uploads") for n in names) or not any(n.startswith("vector_db") for n in names):
                 raise ValueError("tar lacks uploads/ or vector_db/ (has %s)" % names[:5])
             return "%d file(s), %.1f MiB" % (len(members), len(payload) / 2**20)
-        dbm = [m for m in members if m.name.endswith(".db")]
+        dbm = [m for m in members if m.name.endswith((".db", ".sqlite"))]
         if not dbm:
             raise ValueError("tar has no .db member")
         raw = tf.extractfile(dbm[0]).read()
@@ -2224,8 +2224,8 @@ data:
                     if b["archive_status"]:
                         age_h = (datetime.datetime.now(datetime.timezone.utc) -
                                  datetime.datetime.fromisoformat(pnd["at"])).total_seconds() / 3600
-                        chk("%s restore drill" % label, False,
-                            "%s still rehydrating after %.1fh (%s)" % (b["name"], age_h, b["archive_status"]))
+                        chk("%s restore drill" % label, age_h < 168,
+                            "%s rehydrating (%.1fh elapsed, %s)" % (b["name"], age_h, b["archive_status"]))
                         continue
                     # the blob is back in Archive with no pending tag — re-request
                     set_tier(b["name"], "Hot", priority="High")

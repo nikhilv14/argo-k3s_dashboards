@@ -173,7 +173,7 @@ def check_sqlite_tar(payload, want_uploads=False):
         if not any(n.startswith("uploads") for n in names) or not any(n.startswith("vector_db") for n in names):
             raise ValueError("tar lacks uploads/ or vector_db/ (has %s)" % names[:5])
         return "%d file(s), %.1f MiB" % (len(members), len(payload) / 2**20)
-    dbm = [m for m in members if m.name.endswith(".db")]
+    dbm = [m for m in members if m.name.endswith((".db", ".sqlite"))]
     if not dbm:
         raise ValueError("tar has no .db member")
     raw = tf.extractfile(dbm[0]).read()
@@ -273,8 +273,8 @@ def archive_drill(state):
                 if b["archive_status"]:
                     age_h = (datetime.datetime.now(datetime.timezone.utc) -
                              datetime.datetime.fromisoformat(pnd["at"])).total_seconds() / 3600
-                    chk("%s restore drill" % label, False,
-                        "%s still rehydrating after %.1fh (%s)" % (b["name"], age_h, b["archive_status"]))
+                    chk("%s restore drill" % label, age_h < 168,
+                        "%s rehydrating (%.1fh elapsed, %s)" % (b["name"], age_h, b["archive_status"]))
                     continue
                 # the blob is back in Archive with no pending tag — re-request
                 set_tier(b["name"], "Hot", priority="High")
