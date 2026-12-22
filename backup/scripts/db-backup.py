@@ -149,7 +149,7 @@ def pg_dump(db):
 
 
 REMOTE_SCRIPT = r'''import sqlite3, sys, tarfile, tempfile, os
-paths = %s
+paths = __PATHS__
 out = sys.stdout.buffer
 tf = tarfile.open(fileobj=out, mode="w|")
 for p in paths:
@@ -172,7 +172,7 @@ def tar_from_host(name):
         ["ssh", "-i", SSH_KEY, "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no",
          "-o", "UserKnownHostsFile=/dev/null", "-o", "ConnectTimeout=15",
          "%s@%s" % (user, host), "sudo -n python3 -"],
-        input=(REMOTE_SCRIPT % repr(paths)).encode(), capture_output=True)
+        input=REMOTE_SCRIPT.replace("__PATHS__", repr(paths)).encode(), capture_output=True)
     if p.returncode != 0:
         raise RuntimeError("ssh %s failed: %s" % (host, p.stderr.decode()[-300:]))
     if len(p.stdout) < 512:
@@ -184,12 +184,16 @@ def tar_from_host(name):
 
 def heimdall_lan_tar():
     sa = "/var/run/secrets/kubernetes.io/serviceaccount"
-    cmd = ["kubectl", "--server=https://kubernetes.default.svc",
-           "--token=" + open(sa + "/token").read().strip(),
-           "--certificate-authority=" + sa + "/ca.crt",
-           "-n", "admin-dash", "exec", "deploy/heimdall-lan", "-c", "heimdall",
-           "--", "sh", "-c", "base64 -w0 /config/www/app.sqlite"]
-    p = subprocess.run(cmd, capture_output=True)
+    base = ["kubectl", "--server=https://kubernetes.default.svc",
+            "--token=" + open(sa + "/token").read().strip(),
+            "--certificate-authority=" + sa + "/ca.crt", "-n", "admin-dash"]
+    gp = subprocess.run(base + ["get", "pods", "-l", "app=heimdall-lan", "-o",
+                                "jsonpath={.items[0].metadata.name}"], capture_output=True)
+    if gp.returncode != 0 or not gp.stdout.strip():
+        raise RuntimeError("heimdall-lan pod lookup failed: %s" % gp.stderr.decode()[-200:])
+    pod = gp.stdout.decode().strip()
+    p = subprocess.run(base + ["exec", pod, "-c", "heimdall", "--", "sh", "-c",
+                               "base64 -w0 /config/www/app.sqlite"], capture_output=True)
     if p.returncode != 0:
         raise RuntimeError("kubectl exec failed: %s" % p.stderr.decode()[-300:])
     raw = base64.b64decode(p.stdout.strip())
