@@ -19,8 +19,8 @@ spec:
           restartPolicy: Never
           containers:
             - name: backup
-              # postgres:16-alpine for a matching pg_dump; python3/zstd/openssl/ssh bolted on at start
-              image: postgres:16-alpine
+              # postgres:19-alpine for a matching pg_dump; python3/zstd/openssl/ssh bolted on at start
+              image: postgres:19-alpine
               command: ["/bin/sh", "-c"]
               args:
                 - |

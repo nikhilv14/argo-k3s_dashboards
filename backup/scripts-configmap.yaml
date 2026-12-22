@@ -1666,7 +1666,7 @@ data:
     """Nightly database backups: pg-shared + the sqlite-only apps.
 
     Postgres (pg-shared, namespace pg): one `pg_dump -Fc` per application database, taken over the
-    network as the owning role (no superuser, no kubectl exec). Runs from the postgres:16-alpine job
+    network as the owning role (no superuser, no kubectl exec). Runs from the postgres:19-alpine job
     image so the client major matches the server.
 
     SQLite (apps with no Postgres backend):
