@@ -1,0 +1,23 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pg-shared-init
+  namespace: pg
+data:
+  10-roles.sh: |
+    #!/bin/sh
+    set -eu
+    mk() {
+      psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname postgres \
+           -v role="$1" -v pw="$2" <<'SQL'
+    SELECT format('CREATE ROLE %I LOGIN PASSWORD %L', :'role', :'pw') \gexec
+    SELECT format('CREATE DATABASE %I OWNER %I', :'role', :'role') \gexec
+    SQL
+    }
+    mk tandoor   "$TANDOOR_PASSWORD"
+    mk hydra     "$HYDRA_PASSWORD"
+    mk kratos    "$KRATOS_PASSWORD"
+    mk grafana   "$GRAFANA_PASSWORD"
+    mk openwebui "$OPENWEBUI_PASSWORD"
+    mk donetick  "$DONETICK_PASSWORD"
+    mk seerr     "$SEERR_PASSWORD"

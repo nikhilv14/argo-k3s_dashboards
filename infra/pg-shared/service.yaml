@@ -1,0 +1,29 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: pg-shared
+  namespace: pg
+spec:
+  selector:
+    app: pg-shared
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: 5432
+---
+# LoadBalancer so the CT111 docker stack (Ory) can reach the shared instance on a stable LAN IP
+apiVersion: v1
+kind: Service
+metadata:
+  name: pg-shared-lb
+  namespace: pg
+  annotations:
+    metallb.universe.tf/loadBalancerIPs: 192.168.12.64
+spec:
+  type: LoadBalancer
+  selector:
+    app: pg-shared
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: 5432
