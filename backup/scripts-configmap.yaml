@@ -1909,8 +1909,11 @@ data:
                 return 0
 
             raw = open(tar_path, "rb").read()
-            if raw[257:262] != b"ustar":
-                raise SystemExit("bundle is not a tar (%r)" % raw[257:262])
+            if raw[:2] != b"\x1f\x8b":
+                raise SystemExit("bundle is not gzip (%r)" % raw[:2])
+            with tarfile.open(tar_path, "r:gz") as _tf:
+                if not _tf.getnames():
+                    raise SystemExit("bundle tar.gz has no members")
             enc = encrypt(raw, compress_level=3)
             blob = "%s%s.tar.gz.zst.enc" % (PREFIX, stamp)
             # Hot first so the read-back proof is possible, then Cold tier
