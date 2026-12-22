@@ -45,7 +45,7 @@ spec:
       containers:
         - name: heimdall
           # Digest of the v2.8.3-ls369 image proven working on CT111.
-          image: lscr.io/linuxserver/heimdall@sha256:928b80d532929a3ff4f53bd49437c721e76334a6d4c9d3d992e522b9ccdd08c2
+          image: lscr.io/linuxserver/heimdall:latest
           env:
             - name: PUID
               value: "1000"

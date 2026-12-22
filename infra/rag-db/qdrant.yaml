@@ -19,7 +19,7 @@ spec:
     spec:
       containers:
         - name: qdrant
-          image: qdrant/qdrant:v1.20.2
+          image: qdrant/qdrant:v1.21.0
           imagePullPolicy: IfNotPresent
           ports:
             - name: http

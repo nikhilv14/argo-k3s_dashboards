@@ -76,7 +76,7 @@ spec:
     spec:
       containers:
         - name: blackbox-exporter
-          image: quay.io/prometheus/blackbox-exporter:v0.29.1
+          image: quay.io/prometheus/blackbox-exporter:v0.30.0
           imagePullPolicy: IfNotPresent
           args:
             - --config.file=/config/blackbox.yml

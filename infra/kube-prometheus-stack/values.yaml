@@ -139,6 +139,8 @@ grafana:
   # Rotate by re-sealing that secret; do NOT put the password here in plain
   # text (a plaintext value also breaks the dashboard sidecar when it drifts
   # from the live UI password).
+  image:
+    tag: 13.4.0-distroless
   admin:
     existingSecret: grafana-admin
   # The 5Gi PVC is truenas-iscsi (ReadWriteOnce). A RollingUpdate starts the new
