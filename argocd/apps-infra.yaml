@@ -101,6 +101,10 @@ spec:
       - ServerSideApply=true
       - CreateNamespace=true
       - RespectIgnoreDifferences=true
+      # chart 0.16.2 shrinks the speaker DaemonSet from 4 containers (speaker/frr/reloader/
+      # frr-metrics) to 1 (BGP moved to the frr-k8s subchart); a server-side patch cannot
+      # drop them, so replace the object instead of diff-patching it.
+      - Replace=true
 ---
 # csi-driver-nfs 4.12.x is no longer published to the chart repo; source the
 # exact deployed chart from the v4.12.1 git tag instead (charts/v4.12.1/...).
