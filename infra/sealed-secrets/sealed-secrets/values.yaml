@@ -59,6 +59,9 @@ revisionHistoryLimit: ""
 ## @param createController Specifies whether the Sealed Secrets controller should be created
 ##
 createController: true
+## @param replicas Number of controller replicas (HA; controllers are stateless, share the sealing key)
+##
+replicas: 2
 ## @param secretName The name of an existing TLS secret containing the key used to encrypt secrets
 ##
 secretName: "sealed-secrets-key"
@@ -243,7 +246,16 @@ runtimeClassName: ""
 ## @param affinity [object] Affinity for Sealed Secret pods assignment
 ## ref: https://kubernetes.io/docs/concepts/configuration/assign-pod-node/#affinity-and-anti-affinity
 ##
-affinity: {}
+affinity:
+  podAntiAffinity:
+    preferredDuringSchedulingIgnoredDuringExecution:
+      - weight: 100
+        podAffinityTerm:
+          topologyKey: kubernetes.io/hostname
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/instance: sealed-secrets
+              app.kubernetes.io/name: sealed-secrets
 ## @param nodeSelector [object] Node labels for Sealed Secret pods assignment
 ## ref: https://kubernetes.io/docs/user-guide/node-selection/
 ##
@@ -585,7 +597,7 @@ metrics:
 pdb:
   ## @param pdb.create Specifies whether a PodDisruptionBudget should be created
   ##
-  create: false
+  create: true
   ## @param pdb.minAvailable The minimum number of pods (non number to omit)
   ##
   minAvailable: 1

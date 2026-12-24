@@ -1,2 +1,48 @@
 crds:
   enabled: true
+
+# HA + node-loss resilience: run 2 replicas of each cert-manager component,
+# spread across nodes (soft spread so a 2-node outage can still schedule) and
+# protect with a PDB so drains don't take out the last pod. With the cluster
+# on 4 nodes (one of them a GPU worker), losing any single node should still
+# leave a ready cert-manager/webhook/cainjector.
+replicaCount: 2
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: ScheduleAnyway
+    labelSelector:
+      matchLabels:
+        app.kubernetes.io/component: controller
+        app.kubernetes.io/instance: cert-manager
+
+webhook:
+  replicaCount: 2
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 1
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: kubernetes.io/hostname
+      whenUnsatisfiable: ScheduleAnyway
+      labelSelector:
+        matchLabels:
+          app.kubernetes.io/component: webhook
+          app.kubernetes.io/instance: cert-manager
+
+cainjector:
+  replicaCount: 2
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 1
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: kubernetes.io/hostname
+      whenUnsatisfiable: ScheduleAnyway
+      labelSelector:
+        matchLabels:
+          app.kubernetes.io/component: cainjector
+          app.kubernetes.io/instance: cert-manager

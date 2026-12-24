@@ -105,6 +105,18 @@ prometheus:
 kube-state-metrics:
   image:
     tag: v2.21.0
+  # HA: two replicas spread across nodes + PDB so a single node loss or drain
+  # does not blind the cluster's object-level metrics.
+  replicas: 2
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: kubernetes.io/hostname
+      whenUnsatisfiable: ScheduleAnyway
+      labelSelector:
+        matchLabels:
+          app.kubernetes.io/name: kube-state-metrics
+  podDisruptionBudget:
+    minAvailable: 1
   metricAnnotationsAllowList:
     - deployments=[argocd.argoproj.io/tracking-id]
     - statefulsets=[argocd.argoproj.io/tracking-id]
@@ -112,6 +124,9 @@ kube-state-metrics:
 
 alertmanager:
   alertmanagerSpec:
+    # HA: 2 replicas (operator wires the gossip mesh); each has its own 2Gi
+    # RWO PVC from volumeClaimTemplate below.
+    replicas: 2
     resources:
       requests:
         cpu: 25m
@@ -134,6 +149,9 @@ alertmanager:
     # when useExistingSecret is true.
     useExistingSecret: true
     configSecret: alertmanager-homelab-config
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 1
 
 grafana:
   # Admin credentials live in the SealedSecret grafana-admin
