@@ -1,0 +1,55 @@
+# Descheduler (CronJob, gentle rebalance).
+# Why: when a node goes down, the scheduler puts replacement pods where it can
+# and never moves them back when the node returns (after the 2026-12-23 z690
+# outage, k3s-node1 ended up with 36 pods / 76% CPU requests while z690 ran 1
+# pod). This CronJob politely drains overutilised nodes toward underutilised
+# ones so a second node loss still has somewhere to go.
+#
+# Deliberately conservative:
+#   - only pods WITHOUT a PVC are candidates (ignorePvcPods: true) so iSCSI/RWX
+#     volumes don't bounce (and prometheus/grafana/DBs/loki never move);
+#   - system-critical and DaemonSet pods are left alone;
+#   - nodeFit: true means a pod is only evicted when the target node can
+#     actually fit its requests;
+#   - at most 2 pods per node per run and only pods older than 1h (so freshly
+#     created replicas aren't churned);
+#   - pods whose current node is below targetThresholds and whose target is
+#     above thresholds are untouched - this only runs when there is real skew.
+kind: CronJob
+schedule: "*/15 * * * *"
+activeDeadlineSeconds: 120
+successfulJobsHistoryLimit: 1
+failedJobsHistoryLimit: 1
+
+cmdOptions:
+  v: 2
+
+deschedulerPolicyAPIVersion: "descheduler/v1alpha2"
+deschedulerPolicy:
+  maxNoOfPodsToEvictPerNode: 2
+  profiles:
+    - name: gentle-rebalance
+      pluginConfig:
+        - name: DefaultEvictor
+          args:
+            evictSystemCriticalPods: false
+            evictFailedBarePods: false
+            evictLocalStoragePods: false
+            evictDaemonSetPods: false
+            ignorePvcPods: true
+            nodeFit: true
+            minPodAge: 1h
+        - name: LowNodeUtilization
+          args:
+            thresholds:
+              cpu: 20
+              memory: 20
+            targetThresholds:
+              cpu: 55
+              memory: 55
+      plugins:
+        balance:
+          enabled:
+            - LowNodeUtilization
+        deschedule:
+          enabled: []

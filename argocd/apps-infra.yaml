@@ -533,3 +533,35 @@ spec:
       selfHeal: true
     syncOptions:
       - ServerSideApply=true
+---
+# Descheduler: gentle low-node-utilization rebalance (CronJob every 15m).
+# Keeps a returning node from sitting empty while another node carries the
+# whole cluster (which is what happened to z690 after the 2026-12-23 outage).
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: descheduler
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "4"
+spec:
+  project: infra
+  sources:
+    - repoURL: https://kubernetes-sigs.github.io/descheduler/
+      chart: descheduler
+      targetRevision: 0.37.0
+      helm:
+        valueFiles:
+          - $values/infra/descheduler/values.yaml
+    - repoURL: https://github.com/nikhilv14/argo-k3s_dashboards.git
+      targetRevision: main
+      ref: values
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: kube-system
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - ServerSideApply=true
