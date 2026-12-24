@@ -88,8 +88,11 @@ spec:
                   key: OAUTH_CLIENT_SECRET
             - name: OPENID_REDIRECT_URI
               value: https://chat.daemonagent.net/oauth/oidc/callback
+            # offline_access is required for Hydra to issue a refresh_token; without
+            # it every OAuth session has no refresh token and dies when the access
+            # token expires ('Failed to refresh token' / OpenWebUIOAuthFailures alert).
             - name: OAUTH_SCOPES
-              value: openid email profile
+              value: openid email profile offline_access
             - name: OAUTH_PROVIDER_NAME
               value: daemonagent SSO
             - name: OAUTH_MERGE_ACCOUNTS_BY_EMAIL
