@@ -1,0 +1,114 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: node-down-pod-reaper-script
+  namespace: kube-system
+data:
+  reaper.py: |
+    #!/usr/bin/env python3
+    """Force-delete pods stuck Terminating on a node that has been NotReady.
+
+    Why: when a k3s node dies, the node controller via taint eviction sets
+    deletionTimestamp on its pods (~5 min after NotReady), but termination is only
+    completed by the kubelet -- which is gone. The pods therefore sit Terminating
+    forever, and the ReplicaSet/StatefulSet controllers still count them as existing,
+    so no replacement is created anywhere else. This cluster runs almost every
+    workload as a single replica, so one dead node = that workload is down until
+    someone manually force-deletes the pods (this is what happened on 2026-12-23:
+    31 pods stayed Terminating for 5 hours and took ArgoCD, cert-manager,
+    sealed-secrets, monitoring and the LLM stack with them).
+
+    Policy: act only on pods whose node has been NotReady for >= NODE_DOWN_MINUTES
+    and which already carry a deletionTimestamp (i.e. the platform already decided
+    to remove them). Nothing healthy is touched, and a node that merely blipped is
+    left alone. Deleting them with gracePeriodSeconds=0 lets the controller create
+    the replacement pod immediately; RWO iSCSI PVCs then take the usual ~6 min
+    force-detach before attaching on the new node.
+    """
+    import json
+    import os
+    import ssl
+    import urllib.error
+    import urllib.request
+    from datetime import datetime, timezone
+
+    HOST = os.environ.get("KUBERNETES_SERVICE_HOST", "kubernetes.default.svc")
+    PORT = os.environ.get("KUBERNETES_SERVICE_PORT", "443")
+    BASE = f"https://{HOST}:{PORT}"
+    SA_DIR = "/var/run/secrets/kubernetes.io/serviceaccount"
+    TOKEN = open(os.path.join(SA_DIR, "token")).read().strip()
+    CTX = ssl.create_default_context(cafile=os.path.join(SA_DIR, "ca.crt"))
+    DOWN_MIN = float(os.environ.get("NODE_DOWN_MINUTES", "10"))
+    DRY_RUN = os.environ.get("DRY_RUN", "false").lower() == "true"
+
+
+    def call(method, path, body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(
+            BASE + path,
+            data=data,
+            method=method,
+            headers={
+                "Authorization": "Bearer " + TOKEN,
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+            },
+        )
+        with urllib.request.urlopen(req, context=CTX, timeout=30) as resp:
+            return json.loads(resp.read() or b"{}")
+
+
+    def parse_ts(value):
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+    def main():
+        now = datetime.now(timezone.utc)
+        nodes = call("GET", "/api/v1/nodes")["items"]
+        bad = {}
+        for node in nodes:
+            name = node["metadata"]["name"]
+            ready = next(
+                (c for c in node["status"].get("conditions", []) if c["type"] == "Ready"),
+                None,
+            )
+            if ready and ready["status"] == "True":
+                continue
+            since = ready.get("lastTransitionTime") if ready else None
+            age_min = (now - parse_ts(since)).total_seconds() / 60 if since else 1e9
+            if age_min >= DOWN_MIN:
+                bad[name] = age_min
+        if not bad:
+            print(f"no node NotReady for >= {DOWN_MIN:g} min; nothing to do")
+            return
+
+        for name, age_min in bad.items():
+            print(f"node {name}: NotReady for {age_min:.1f} min")
+
+        pods = call("GET", "/api/v1/pods")["items"]
+        deleted = 0
+        for pod in pods:
+            node = pod["spec"].get("nodeName")
+            if node not in bad:
+                continue
+            if not pod["metadata"].get("deletionTimestamp"):
+                continue  # only pods the platform already marked for removal
+            ns = pod["metadata"]["namespace"]
+            nm = pod["metadata"]["name"]
+            since = pod["metadata"]["deletionTimestamp"]
+            if DRY_RUN:
+                print(f"would force-delete {ns}/{nm} on {node} (terminating since {since})")
+                continue
+            try:
+                call("DELETE", f"/api/v1/namespaces/{ns}/pods/{nm}", {"gracePeriodSeconds": 0})
+                print(f"force-deleted {ns}/{nm} (was on {node}, terminating since {since})")
+                deleted += 1
+            except urllib.error.HTTPError as exc:
+                if exc.code == 404:
+                    continue
+                print(f"error deleting {ns}/{nm}: HTTP {exc.code} {exc.reason}")
+        print(f"done: {deleted} pod(s) force-deleted")
+
+
+    if __name__ == "__main__":
+        main()

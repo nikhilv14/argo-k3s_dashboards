@@ -503,3 +503,33 @@ spec:
     syncOptions:
       - ServerSideApply=true
       - CreateNamespace=true
+---
+# Node-down pod recovery. Kubernetes never completes deletion of a pod whose
+# kubelet is unreachable, so after a node dies the pods sit Terminating for
+# hours while their controllers still count them as existing -- with single
+# replicas everywhere, the workload stays down. This CronJob force-deletes
+# pods that are already marked for deletion on a node that has been NotReady
+# for 10+ minutes, so the ReplicaSet/StatefulSet creates the replacement on a
+# healthy node.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: node-recovery
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "3"
+spec:
+  project: infra
+  source:
+    repoURL: https://github.com/nikhilv14/argo-k3s_dashboards.git
+    targetRevision: main
+    path: infra/node-recovery
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: kube-system
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - ServerSideApply=true
