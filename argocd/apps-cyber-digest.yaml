@@ -1,0 +1,47 @@
+# ArgoCD addition for cyber-digest: one AppProject + one Application.
+# Copy this file into the argo-k3s_dashboards repo's argocd/ directory (picked
+# up by the existing app-of-apps). Precondition: this repo pushed to
+# git@github.com:nikhilv14/cyber-digest.git (see deploy/README.md).
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: digest
+  namespace: argocd
+spec:
+  description: cyber-digest pipeline (read-only runner, namespace digest)
+  sourceRepos:
+    - git@github.com:nikhilv14/cyber-digest.git
+  destinations:
+    - namespace: digest
+      server: https://kubernetes.default.svc
+  clusterResourceWhitelist:
+    - group: ""
+      kind: Namespace
+    - group: rbac.authorization.k8s.io
+      kind: ClusterRole
+    - group: rbac.authorization.k8s.io
+      kind: ClusterRoleBinding
+  namespaceResourceWhitelist:
+    - group: "*"
+      kind: "*"
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: cyber-digest
+  namespace: argocd
+spec:
+  project: digest
+  source:
+    repoURL: git@github.com:nikhilv14/cyber-digest.git
+    targetRevision: main
+    path: deploy
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: digest
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
