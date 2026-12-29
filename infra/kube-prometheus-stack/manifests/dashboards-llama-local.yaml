@@ -334,11 +334,11 @@ data:
                   },
                   {
                     "color": "orange",
-                    "value": 0.85
+                    "value": 0.90
                   },
                   {
                     "color": "red",
-                    "value": 0.93
+                    "value": 0.97
                   }
                 ]
               }
