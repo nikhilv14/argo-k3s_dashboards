@@ -1,4 +1,6 @@
 # Media stack (CT104 media-stack, 192.168.12.142) - inventory + blackbox probes.
+# NOTE: the local qBittorrent container is disabled (torrent tier moved to the seedbox);
+# the media-qbittorrent Probe was removed on 2026-12-31 so it cannot page as down.
 # These apps live outside k8s, so reachability is a blackbox probe per app.
 # One Probe per target on purpose: blackbox probes its targets sequentially, so a
 # single Probe with 8 targets lets one slow app starve the rest out of the series set.
@@ -27,7 +29,7 @@ data:
         {"id": "sonarr", "name": "Sonarr", "endpoint": "http://192.168.12.142:8989/ping", "public": "https://getm.daemonagent.net"},
         {"id": "seerr", "name": "Seerr (requests)", "endpoint": "http://192.168.12.142:5055/api/v1/status", "public": "https://seerr.daemonagent.net"},
         {"id": "sabnzbd", "name": "SABnzbd (usenet)", "endpoint": "http://192.168.12.142:8080/", "public": "https://usen.daemonagent.net", "note": "category music-dl feeds Aurral"},
-        {"id": "qbittorrent", "name": "qBittorrent", "endpoint": "http://192.168.12.142:8085/", "public": "https://qbt.daemonagent.net"},
+        {"id": "qbittorrent", "name": "qBittorrent (retired 2026-12-31)", "endpoint": null, "public": null, "note": "local container disabled in docker-compose (profiles disabled, ports removed); torrent tier runs on the Pulsed seedbox le4-0-104-254widow.pulsedmedia.com, qBittorrent WebUI reached over an SSH tunnel on the media CT (172.18.0.1:18085) - not blackbox-probeable"},
         {"id": "maintainerr", "name": "Maintainerr", "endpoint": "http://192.168.12.142:6246/", "public": null},
         {"id": "jellyfin", "name": "Jellyfin", "endpoint": "http://192.168.12.142:8096/health", "public": "https://media.daemonagent.net", "note": "probed by apps-critical jellyfin-http; metrics from jellyfin-exporter :9594"}
       ]
@@ -170,29 +172,6 @@ spec:
         - http://192.168.12.142:8080/
       labels:
         name: "SABnzbd (usenet)"
-        host: "media-stack"
-        group: "media"
----
-apiVersion: monitoring.coreos.com/v1
-kind: Probe
-metadata:
-  name: media-qbittorrent
-  namespace: monitoring
-  labels:
-    app.kubernetes.io/part-of: media-stack
-spec:
-  jobName: media-qbittorrent
-  interval: 60s
-  scrapeTimeout: 30s
-  module: http_2xx
-  prober:
-    url: blackbox-exporter.monitoring.svc:9115
-  targets:
-    staticConfig:
-      static:
-        - http://192.168.12.142:8085/
-      labels:
-        name: "qBittorrent"
         host: "media-stack"
         group: "media"
 ---
